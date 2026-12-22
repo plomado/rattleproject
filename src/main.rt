@@ -1163,20 +1163,31 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             .and_then(|v| v.get("decisions"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
+        let brief_slice: Vec<(u64, String)> = b
+            .get("decisions")
+            .and_then(|v| v.as_arr())
+            .map(|decs| {
+                decs.iter()
+                    .map(|d| (get_i64(d, "seq").max(0) as u64, get_str(d, "text").to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let pairs: Vec<(u64, String)> = if omitted_decs > 0 {
             match lp.target_dir.as_deref() {
-                Some(tdir) => goal::load_decisions(tdir).unwrap_or_default(),
-                None => Vec::new(),
+                Some(tdir) => match goal::load_decisions(tdir) {
+                    Ok(all) => all,
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: {}: failed to load full decisions ({}); using brief slice.",
+                            lp.entry.rel, err
+                        );
+                        brief_slice
+                    }
+                },
+                None => brief_slice,
             }
         } else {
-            b.get("decisions")
-                .and_then(|v| v.as_arr())
-                .map(|decs| {
-                    decs.iter()
-                        .map(|d| (get_i64(d, "seq").max(0) as u64, get_str(d, "text").to_string()))
-                        .collect()
-                })
-                .unwrap_or_default()
+            brief_slice
         };
         let sup = goal::superseded_decisions(&pairs);
         let mut proj_constraints: Vec<(u64, &'static str, String)> = Vec::new();
