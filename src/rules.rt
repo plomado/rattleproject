@@ -116,3 +116,25 @@ pub fn convergence_code(converged: bool, stalled: bool, churn_exceeds_done: bool
         4
     }
 }
+
+#[total]
+pub fn corrective_budget_exhausted(attempts: u64, max_attempts: u64) -> bool
+    ensures { result ≡ true ↔ (max_attempts > 0 × attempts ≥ max_attempts) }
+{
+    if max_attempts == 0 {
+        false
+    } else {
+        attempts >= max_attempts
+    }
+}
+
+#[total]
+pub fn disposition_exempts_verify(is_parked: bool, required_by_active_goal: bool) -> bool
+    ensures { result ≡ true ↔ (is_parked ≡ true × required_by_active_goal ≡ false) }
+{
+    if is_parked {
+        !required_by_active_goal
+    } else {
+        false
+    }
+}

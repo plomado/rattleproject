@@ -97,7 +97,7 @@ Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
 | `doctor [--json]` | Check `rattletassk` CLI, config, links, README task IDs, and log integrity |
 | `path SELECTOR` | Print the resolved target directory for a local or linked project |
 | `head SELECTOR` | Verify and print just the 64-char hex head for guarded `rattletassk --at` writes |
-| `goal status\|gaps\|verify\|next\|add\|decompose\|converge` | Closed-loop hierarchical goals, gap discovery, Spec Kit-style convergence audit/append, and evidence-gated verification (exit 0 only when verified) |
+| `goal status\|gaps\|verify\|next\|add\|decompose\|park\|converge` | Closed-loop hierarchical goals, gap discovery, parked dispositions, bounded corrective breaker (`--max-corrective 3`), Spec Kit-style convergence audit/append, and evidence-gated verification (exit 0 only when verified) |
 | `run PROJECT [--] <args...>` | `chdir` + `exec` straight into `rattletassk` for a project (zero I/O wrapping) |
 
 ## Source layout
@@ -109,6 +109,7 @@ Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
 - `src/render.rt` — Fence-aware README template rendering & task-ID validation
 - `src/rt.rt` — One-way `rattletassk` boundary, `exec` passthrough, atomic file publishing
 - `src/main.rt` — CLI dispatch and parallel read-only fan-out via `std::thread::scope`
+- `skills/rattle-converge/SKILL.md` — Reusable closed-loop agent workflow (orient → decompose → bounded plan check → execute → fresh-context converge → strict verify)
 
 ## Tests
 

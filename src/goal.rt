@@ -68,6 +68,69 @@ struct ProjectGraph {
     recent_returned: u64,
     decisions: Vec<(u64, String)>,
     completed_evidence: BTreeMap<String, String>,
+    corrective_attempts: BTreeMap<String, u64>,
+}
+
+const DEFAULT_MAX_CORRECTIVE: u64 = 3;
+
+fn parked_disposition(hold: &str) -> Option<(&'static str, &str)> {
+    for (kind, prefix) in [
+        ("superseded", "[disposition:superseded] "),
+        ("obsolete", "[disposition:obsolete] "),
+        ("wont-do", "[disposition:wont-do] "),
+        ("explicitly-unverified", "[disposition:explicitly-unverified] "),
+    ] {
+        if let Some(rest) = hold.strip_prefix(prefix) {
+            return Some((kind, rest));
+        }
+    }
+    None
+}
+
+fn is_convergence_task(title: &str) -> bool {
+    title.starts_with("[missing/")
+        || title.starts_with("[partial/")
+        || title.starts_with("[contradicts/")
+        || title.starts_with("[unrequested/")
+}
+
+fn parse_leading_u64(s: &str) -> Option<u64> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse::<u64>().ok() }
+}
+
+fn superseded_decisions(decisions: &[(u64, String)]) -> BTreeMap<u64, u64> {
+    let mut map = BTreeMap::new();
+    for (seq, text) in decisions {
+        let lower = text.to_ascii_lowercase();
+        for needle in ["supersedes decision #", "supersedes #"] {
+            let mut offset = 0usize;
+            while let Some(pos) = lower[offset..].find(needle) {
+                let start = offset + pos + needle.len();
+                if let Some(target) = parse_leading_u64(&lower[start..]) {
+                    map.insert(target, *seq);
+                }
+                offset = start;
+            }
+        }
+    }
+    map
+}
+
+fn attempts_for_node(g: &ProjectGraph, n: &Node) -> u64 {
+    let direct = g.corrective_attempts.get(&n.id).copied().unwrap_or(0);
+    let conv_children = if n.milestone {
+        n.needs
+            .iter()
+            .filter_map(|id| g.nodes.get(id))
+            .filter(|c| is_convergence_task(&c.title))
+            .count() as u64
+    } else {
+        0
+    };
+    // One goal converge --append on a done goal records both a reopen and a remediation child;
+    // take max so one round counts as 1 corrective attempt instead of double-counting.
+    direct.max(conv_children)
 }
 
 impl ProjectGraph {
@@ -235,6 +298,7 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
         recent_returned: 0,
         decisions: Vec::new(),
         completed_evidence: BTreeMap::new(),
+        corrective_attempts: BTreeMap::new(),
     };
     let mut lifecycle: Vec<&'static str> = Vec::new();
     for line in raw.lines() {
@@ -358,6 +422,7 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
                     n.submission.clear();
                     n.last = seq;
                 }
+                *g.corrective_attempts.entry(task.to_string()).or_insert(0) += 1;
                 g.returned_count += 1;
                 lifecycle.push("return");
             }
@@ -390,6 +455,7 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
                     n.done = false;
                     n.last = seq;
                 }
+                *g.corrective_attempts.entry(task.to_string()).or_insert(0) += 1;
                 g.reopened_count += 1;
                 lifecycle.push("reopen");
                 g.reopen_dependents(task, seq);
@@ -415,11 +481,25 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
     Ok(g)
 }
 
-fn discover_gaps(g: &ProjectGraph, strict: bool) -> Vec<Gap> {
+fn discover_gaps(g: &ProjectGraph, strict: bool, max_corrective: u64) -> Vec<Gap> {
     let mut gaps = Vec::new();
     let (goal_count, _) = g.milestone_counts();
-    let unfinished_any = g.nodes.values().any(|n| !n.done);
-    if goal_count == 0 && (unfinished_any || g.nodes.is_empty()) {
+    let active_goals: Vec<&Node> = g
+        .nodes
+        .values()
+        .filter(|n| n.milestone && !n.done && parked_disposition(&n.hold).is_none())
+        .collect();
+    let mut active_goal_prereqs: BTreeSet<&str> = BTreeSet::new();
+    for m in &active_goals {
+        for dep in &m.needs {
+            active_goal_prereqs.insert(dep.as_str());
+        }
+    }
+    let unfinished_active = g
+        .nodes
+        .values()
+        .any(|n| !n.done && parked_disposition(&n.hold).is_none());
+    if goal_count == 0 && (unfinished_active || g.nodes.is_empty()) {
         gaps.push(Gap {
             kind: "no_goal".to_string(),
             task: String::new(),
@@ -434,6 +514,31 @@ fn discover_gaps(g: &ProjectGraph, strict: bool) -> Vec<Gap> {
     for n in &nodes {
         if n.done {
             continue;
+        }
+        let is_parked = parked_disposition(&n.hold).is_some();
+        let req_by_active = active_goal_prereqs.contains(n.id.as_str());
+        if is_parked {
+            if !rules::disposition_exempts_verify(true, req_by_active) {
+                gaps.push(Gap {
+                    kind: "parked_prereq".to_string(),
+                    task: n.id.clone(),
+                    parent: String::new(),
+                    detail: format!("Parked task '{}' is still required by an active goal; unlink with unneed.", n.title),
+                });
+            }
+            continue;
+        }
+        let attempts = attempts_for_node(g, n);
+        if rules::corrective_budget_exhausted(attempts, max_corrective) {
+            gaps.push(Gap {
+                kind: "budget_exhausted".to_string(),
+                task: n.id.clone(),
+                parent: String::new(),
+                detail: format!(
+                    "Corrective budget exhausted ({}/{} attempts); stop looping and escalate or re-architect.",
+                    attempts, max_corrective
+                ),
+            });
         }
         if n.invalidated_by != 0 {
             gaps.push(Gap {
@@ -708,18 +813,29 @@ fn node_to_json(g: &ProjectGraph, node: &Node, visited: &mut BTreeSet<String>) -
     ])
 }
 
-fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool), String> {
+fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool, u64), String> {
     let mut sel: Option<String> = None;
     let mut as_json = false;
     let mut strict = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            "--strict" => strict = true,
+    let mut max_corrective = DEFAULT_MAX_CORRECTIVE;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { as_json = true; i += 1; }
+            "--strict" => { strict = true; i += 1; }
             "--all" => {
                 if sel.is_some() {
                     return Err("Use either SELECTOR or --all, not both.".to_string());
                 }
+                i += 1;
+            }
+            "--max-corrective" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --max-corrective".to_string());
+                }
+                max_corrective = args[i + 1].parse::<u64>()
+                    .map_err(|_| "Use a nonnegative integer for --max-corrective.".to_string())?;
+                i += 2;
             }
             other if other.starts_with('-') => return Err(format!("Unknown option: {}", other)),
             other => {
@@ -727,14 +843,15 @@ fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool), 
                     return Err("Unexpected extra positional argument.".to_string());
                 }
                 sel = Some(other.to_string());
+                i += 1;
             }
         }
     }
-    Ok((sel, as_json, strict))
+    Ok((sel, as_json, strict, max_corrective))
 }
 
 fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, strict) = parse_sel_and_flags(args)?;
+    let (sel, as_json, strict, max_corrective) = parse_sel_and_flags(args)?;
     let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
     let loaded = load_graphs_parallel(&entries);
 
@@ -742,7 +859,7 @@ fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
         let mut rows = Vec::new();
         for lg in &loaded {
             if let Some(ref g) = lg.graph {
-                let gaps = discover_gaps(g, strict);
+                let gaps = discover_gaps(g, strict, max_corrective);
                 let (goal_count, done_goals) = g.milestone_counts();
                 let conv = convergence_label(g, &gaps);
                 let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
@@ -789,7 +906,7 @@ fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
             println!("  [ERR] {}: {}", lg.entry.rel, lg.error.as_deref().unwrap_or("unknown"));
             continue;
         };
-        let gaps = discover_gaps(g, strict);
+        let gaps = discover_gaps(g, strict, max_corrective);
         let (goal_count, done_goals) = g.milestone_counts();
         let conv = convergence_label(g, &gaps);
         let arrow = if lg.linked { " ->" } else { "" };
@@ -812,7 +929,7 @@ fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
 }
 
 fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, strict) = parse_sel_and_flags(args)?;
+    let (sel, as_json, strict, max_corrective) = parse_sel_and_flags(args)?;
     let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
     let loaded = load_graphs_parallel(&entries);
 
@@ -820,7 +937,7 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
     let mut json_rows = Vec::new();
     for lg in &loaded {
         if let Some(ref g) = lg.graph {
-            let gaps = discover_gaps(g, strict);
+            let gaps = discover_gaps(g, strict, max_corrective);
             total_gaps += gaps.len();
             if as_json {
                 let items: Vec<Value> = gaps
@@ -862,7 +979,7 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
             println!("  [ERR] {}: {}", lg.entry.rel, lg.error.as_deref().unwrap_or("unknown"));
             continue;
         };
-        let gaps = discover_gaps(g, strict);
+        let gaps = discover_gaps(g, strict, max_corrective);
         if gaps.is_empty() {
             println!("  [0] {}  (verified)", lg.entry.rel);
             continue;
@@ -881,16 +998,21 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
 }
 
 fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, strict) = parse_sel_and_flags(args)?;
+    let (sel, as_json, strict, max_corrective) = parse_sel_and_flags(args)?;
     let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
     let loaded = load_graphs_parallel(&entries);
 
     let mut failed = 0usize;
+    let mut escalate_any = false;
     let mut rows = Vec::new();
     for lg in &loaded {
         match lg.graph {
             Some(ref g) => {
-                let gaps = discover_gaps(g, strict);
+                let gaps = discover_gaps(g, strict, max_corrective);
+                let escalate = gaps.iter().any(|gp| gp.kind == "budget_exhausted");
+                if escalate {
+                    escalate_any = true;
+                }
                 let (goal_count, done_goals) = g.milestone_counts();
                 let ok = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
                 let conv = convergence_label(g, &gaps);
@@ -901,13 +1023,20 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
                     rows.push(Value::Obj(vec![
                         ("project".to_string(), Value::Str(lg.entry.rel.clone())),
                         ("verified".to_string(), Value::Bool(ok)),
+                        ("escalate".to_string(), Value::Bool(escalate)),
                         ("goals".to_string(), Value::Int(goal_count as i64)),
                         ("goalsDone".to_string(), Value::Int(done_goals as i64)),
                         ("gaps".to_string(), Value::Int(gaps.len() as i64)),
                         ("convergence".to_string(), Value::Str(conv.to_string())),
                     ]));
                 } else {
-                    let tag = if ok { "VERIFIED" } else { "NOT VERIFIED" };
+                    let tag = if ok {
+                        "VERIFIED"
+                    } else if escalate {
+                        "ESCALATE"
+                    } else {
+                        "NOT VERIFIED"
+                    };
                     println!(
                         "[{}] {}  ({}/{} goals · {} gap(s) · {})",
                         tag, lg.entry.rel, done_goals, goal_count, gaps.len(), conv
@@ -921,6 +1050,7 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
                     rows.push(Value::Obj(vec![
                         ("project".to_string(), Value::Str(lg.entry.rel.clone())),
                         ("verified".to_string(), Value::Bool(false)),
+                        ("escalate".to_string(), Value::Bool(false)),
                         ("error".to_string(), Value::Str(msg.to_string())),
                     ]));
                 } else {
@@ -933,6 +1063,7 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
         let doc = Value::Obj(vec![
             ("strict".to_string(), Value::Bool(strict)),
             ("verified".to_string(), Value::Bool(failed == 0)),
+            ("escalate".to_string(), Value::Bool(escalate_any)),
             ("failed".to_string(), Value::Int(failed as i64)),
             ("projects".to_string(), Value::Arr(rows)),
         ]);
@@ -945,7 +1076,7 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
 }
 
 fn cmd_goal_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, _) = parse_sel_and_flags(args)?;
+    let (sel, as_json, _, _) = parse_sel_and_flags(args)?;
     let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
     let loaded = load_graphs_parallel(&entries);
 
@@ -1227,19 +1358,83 @@ fn cmd_goal_decompose(root: &Path, cfg: &Config, args: &[String]) -> Result<(), 
     Ok(())
 }
 
+fn cmd_goal_park(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject goal park SELECTOR ID --disposition superseded|obsolete|wont-do|explicitly-unverified --reason TEXT [--agent WORKER]".to_string());
+    }
+    let selector = &args[0];
+    let id_prefix = &args[1];
+    let mut disposition: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if i + 1 >= args.len() {
+            return Err(format!("Missing value for {}", args[i]));
+        }
+        match args[i].as_str() {
+            "--disposition" => disposition = Some(args[i + 1].clone()),
+            "--reason" => reason = Some(args[i + 1].clone()),
+            "--agent" => agent = Some(args[i + 1].clone()),
+            other => return Err(format!("Unknown option for goal park: {}", other)),
+        }
+        i += 2;
+    }
+    let disp = disposition.ok_or_else(|| "Supply --disposition superseded|obsolete|wont-do|explicitly-unverified.".to_string())?;
+    if !matches!(disp.as_str(), "superseded" | "obsolete" | "wont-do" | "explicitly-unverified") {
+        return Err("Use --disposition superseded|obsolete|wont-do|explicitly-unverified.".to_string());
+    }
+    let rtext = reason.ok_or_else(|| "Supply --reason TEXT explaining why this item is parked.".to_string())?;
+    let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
+    let graph = load_graph(&target_dir)?;
+    let full_id = graph.resolve_id(id_prefix)?;
+    let node = graph.nodes.get(&full_id).cloned()
+        .ok_or_else(|| "Resolved task disappeared during replay.".to_string())?;
+    if node.done {
+        return Err(format!("Task {} is already done; cannot park completed work.", full_id));
+    }
+
+    let worker = ensure_worker(&target_dir, agent.as_deref())?;
+    let base = req_prefix();
+    let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
+    if !node.hold.is_empty() {
+        let out_u = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.ub", base), "unblock", &full_id, &format!("Reclassifying hold as disposition:{}", disp)],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_u)?, "id").to_string();
+    }
+    let hold_msg = format!("[disposition:{}] {}", disp, rtext);
+    let out_b = rt::rt(
+        &["--agent", &worker, "--at", &head, "--request", &format!("{}.bk", base), "block", &full_id, &hold_msg],
+        Some(&target_dir),
+    )?;
+    head = json_str(&json::parse(&out_b)?, "id").to_string();
+
+    println!("Parked {} in {} as [disposition:{}] (head {})", full_id, entry.rel, disp, head);
+    for m in graph.nodes.values() {
+        if m.milestone && !m.done && parked_disposition(&m.hold).is_none() && m.needs.iter().any(|x| x == &full_id) {
+            eprintln!("Warning: active goal {} ('{}') still lists {} in needs; run unneed so goal verify passes.", m.id, m.title, full_id);
+        }
+    }
+    Ok(())
+}
+
 fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
             "Usage:\n  \
-               rattleproject goal converge SELECTOR [--json] [--strict]\n  \
+               rattleproject goal converge SELECTOR [--json] [--strict] [--max-corrective N]\n  \
                rattleproject goal converge SELECTOR --append GOAL_ID --type missing|partial|contradicts|unrequested \\\n    \
-                 --severity critical|high|medium|low --source REF --evidence TEXT --work TITLE --done CRITERIA [--agent WORKER]"
+                 --severity critical|high|medium|low --source REF --evidence TEXT --work TITLE --done CRITERIA [--agent WORKER] [--max-corrective N] [--force]"
         );
         return Ok(());
     }
     let selector = &args[0];
     let mut as_json = false;
     let mut strict = false;
+    let mut force = false;
+    let mut max_corrective = DEFAULT_MAX_CORRECTIVE;
     let mut append_goal: Option<String> = None;
     let mut gap_type: Option<String> = None;
     let mut severity: Option<String> = None;
@@ -1254,7 +1449,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         match args[i].as_str() {
             "--json" => { as_json = true; i += 1; }
             "--strict" => { strict = true; i += 1; }
-            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--agent") => {
+            "--force" => { force = true; i += 1; }
+            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--agent" | "--max-corrective") => {
                 if i + 1 >= args.len() {
                     return Err(format!("Missing value for {}", flag));
                 }
@@ -1268,6 +1464,10 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
                     "--work" => work_title = Some(val),
                     "--done" => done_criteria = Some(val),
                     "--agent" => agent = Some(val),
+                    "--max-corrective" => {
+                        max_corrective = val.parse::<u64>()
+                            .map_err(|_| "Use a nonnegative integer for --max-corrective.".to_string())?;
+                    }
                     _ => {}
                 }
                 i += 2;
@@ -1296,6 +1496,13 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         let goal_id = graph.resolve_id(goal_prefix)?;
         let goal_node = graph.nodes.get(&goal_id).cloned()
             .ok_or_else(|| "Resolved goal disappeared during replay.".to_string())?;
+        let attempts = attempts_for_node(&graph, &goal_node);
+        if !force && rules::corrective_budget_exhausted(attempts, max_corrective) {
+            return Err(format!(
+                "Corrective budget exhausted for {} ({}/{} attempts). Stop looping and escalate to the owner, or re-run with --force.",
+                goal_id, attempts, max_corrective
+            ));
+        }
         let worker = ensure_worker(&target_dir, agent.as_deref())?;
         let base = req_prefix();
         let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
@@ -1348,7 +1555,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     }
 
     // Read-only convergence audit packet (disregards completion status as proof)
-    let gaps = discover_gaps(&graph, strict);
+    let gaps = discover_gaps(&graph, strict, max_corrective);
+    let superseded = superseded_decisions(&graph.decisions);
     let (goal_count, done_goals) = graph.milestone_counts();
     let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
     let conv = convergence_label(&graph, &gaps);
@@ -1356,16 +1564,31 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     let mut nodes: Vec<&Node> = graph.nodes.values().collect();
     nodes.sort_by_key(|n| (prio_ord(&n.priority), n.created));
     let goals: Vec<&Node> = nodes.iter().copied().filter(|n| n.milestone).collect();
-    let tasks: Vec<&Node> = nodes.iter().copied().filter(|n| !n.milestone).collect();
+    let tasks: Vec<&Node> = nodes.iter().copied().filter(|n| !n.milestone && parked_disposition(&n.hold).is_none()).collect();
+    let parked: Vec<&Node> = nodes.iter().copied().filter(|n| parked_disposition(&n.hold).is_some()).collect();
 
     if as_json {
         let constraints_json: Vec<Value> = graph
             .decisions
             .iter()
             .map(|(seq, text)| {
+                let sup = superseded.get(seq).map(|s| Value::Int(*s as i64)).unwrap_or(Value::Null);
                 Value::Obj(vec![
                     ("seq".to_string(), Value::Int(*seq as i64)),
                     ("text".to_string(), Value::Str(text.clone())),
+                    ("supersededBy".to_string(), sup),
+                ])
+            })
+            .collect();
+        let parked_json: Vec<Value> = parked
+            .iter()
+            .map(|n| {
+                let (kind, reason) = parked_disposition(&n.hold).unwrap_or(("parked", n.hold.as_str()));
+                Value::Obj(vec![
+                    ("id".to_string(), Value::Str(n.id.clone())),
+                    ("title".to_string(), Value::Str(n.title.clone())),
+                    ("disposition".to_string(), Value::Str(kind.to_string())),
+                    ("reason".to_string(), Value::Str(reason.to_string())),
                 ])
             })
             .collect();
@@ -1418,6 +1641,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             ("constraints".to_string(), Value::Arr(constraints_json)),
             ("goals".to_string(), Value::Arr(goals_json)),
             ("tasks".to_string(), Value::Arr(tasks_json)),
+            ("parked".to_string(), Value::Arr(parked_json)),
             ("structuralGaps".to_string(), Value::Arr(gaps_json)),
         ]);
         println!("{}", json::to_json_pretty(&doc));
@@ -1434,7 +1658,11 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     }
     println!("\nConstraints / decisions ({})", graph.decisions.len());
     for (seq, text) in &graph.decisions {
-        println!("  - #{}: {}", seq, first_line(text));
+        let sup_note = match superseded.get(seq) {
+            Some(by) => format!(" [superseded by #{}]", by),
+            None => String::new(),
+        };
+        println!("  - #{}: {}{}", seq, first_line(text), sup_note);
     }
     println!("\nGoals to audit ({})", goals.len());
     for n in &goals {
@@ -1453,6 +1681,14 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         println!("  - [{}] {} {}", graph.status(n), short, n.title);
         if let Some(ev) = graph.completed_evidence.get(&n.id) {
             println!("      Claimed: {}", first_line(ev));
+        }
+    }
+    if !parked.is_empty() {
+        println!("\nParked / dispositioned ({})", parked.len());
+        for n in &parked {
+            let short = &n.id[..n.id.len().min(12)];
+            let (kind, reason) = parked_disposition(&n.hold).unwrap_or(("parked", n.hold.as_str()));
+            println!("  - [disposition:{}] {} {} — {}", kind, short, n.title, reason);
         }
     }
     if !gaps.is_empty() {
@@ -1476,12 +1712,13 @@ pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
         println!(
             "rattleproject goal — closed-loop hierarchical goal engine over Rattletassk\n\n\
              Subcommands:\n  \
-               goal status [SELECTOR] [--json] [--strict]    Goal -> subgoal -> task tree and convergence\n  \
-               goal gaps [SELECTOR] [--json] [--strict]      Discover missing/held/invalidated/orphan work\n  \
-               goal verify [SELECTOR] [--json] [--strict]    Exit 0 ONLY when all goals are done with 0 gaps\n  \
-               goal next [SELECTOR] [--json]                 Deepest actionable leaf (or decompose) per goal\n  \
-               goal converge SELECTOR [--json] [--strict]    Read-only intent & evidence audit packet\n  \
-               goal converge SELECTOR --append GOAL_ID --type T --severity S --source R --evidence E --work W --done C\n  \
+               goal status [SELECTOR|--all] [--json] [--strict] [--max-corrective N]\n  \
+               goal gaps [SELECTOR|--all] [--json] [--strict] [--max-corrective N]\n  \
+               goal verify [SELECTOR|--all] [--json] [--strict] [--max-corrective N]\n  \
+               goal next [SELECTOR|--all] [--json]\n  \
+               goal park SELECTOR ID --disposition superseded|obsolete|wont-do|explicitly-unverified --reason TEXT [--agent W]\n  \
+               goal converge SELECTOR [--json] [--strict] [--max-corrective N]\n  \
+               goal converge SELECTOR --append GOAL_ID --type T --severity S --source R --evidence E --work W --done C [--force]\n  \
                goal add SELECTOR TITLE --criteria TEXT [--priority P] [--reviewer R] [--parent ID] [--agent W]\n  \
                goal decompose SELECTOR GOAL_ID (--task T --done C | --subgoal T --criteria C)... [--priority P] [--reviewer R] [--agent W]"
         );
@@ -1492,6 +1729,7 @@ pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
         "gaps" => cmd_goal_gaps(root, cfg, &args[1..]),
         "verify" => cmd_goal_verify(root, cfg, &args[1..]),
         "next" => cmd_goal_next(root, cfg, &args[1..]),
+        "park" => cmd_goal_park(root, cfg, &args[1..]),
         "converge" => cmd_goal_converge(root, cfg, &args[1..]),
         "add" => cmd_goal_add(root, cfg, &args[1..]),
         "decompose" => cmd_goal_decompose(root, cfg, &args[1..]),

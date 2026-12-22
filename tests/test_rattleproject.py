@@ -648,6 +648,95 @@ class GoalEngineTests(unittest.TestCase):
         gs3 = json.loads(self.rp("goal", "status", "stuck", "--json").stdout)
         self.assertEqual(gs3["projects"][0]["convergence"], "churning")
 
+    def test_parked_dispositions_decision_supersession_and_corrective_breaker(self):
+        self.assertEqual(
+            self.rp("init", "gov", "--title", "Governance App",
+                    "--purpose", "Verify parked dispositions and budgets.",
+                    "--next", "Initial active step.",
+                    "--done", "Active step verified.").returncode, 0
+        )
+        proj = self.root / "gov"
+        w = run_rt(proj, self.env, "worker", "govbot")
+        init_tid = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+
+        # Decisions where second supersedes first
+        h = run_rt(proj, self.env, "verify").split()[2]
+        d1 = json.loads(run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "d1",
+                               "decision", "Build locally on macOS.", "Initial plan."))
+        d1_seq = d1["seq"]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        d2 = json.loads(run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "d2",
+                               "decision", "Build strictly in CI.", f"Supersedes decision #{d1_seq}."))
+        d2_seq = d2["seq"]
+
+        cv = json.loads(self.rp("goal", "converge", "gov", "--json").stdout)
+        by_seq = {c["seq"]: c for c in cv["constraints"]}
+        self.assertEqual(by_seq[d1_seq]["supersededBy"], d2_seq)
+        self.assertIsNone(by_seq[d2_seq]["supersededBy"])
+
+        # Add root goal, decompose into active task + obsolete task
+        root_id = self.rp("goal", "add", "gov", "Deliver CI build", "--criteria", "CI build green.",
+                          "--reviewer", "peer", "--agent", w).stdout.split()[2]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "n.init", "needs", root_id, init_tid)
+        h = run_rt(proj, self.env, "verify").split()[2]
+        obs = json.loads(run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "c.obs",
+                                "create", "Old local script", "Legacy macOS runner."))
+        obs_tid = obs["task"]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "n.obs", "needs", root_id, obs_tid)
+
+        # Parking while still wired to active goal warns and flags parked_prereq
+        pk = self.rp("goal", "park", "gov", obs_tid, "--disposition", "superseded",
+                     "--reason", "Replaced by CI workflow.", "--agent", w)
+        self.assertEqual(pk.returncode, 0, pk.stderr)
+        self.assertIn("Warning:", pk.stderr)
+        gaps_linked = json.loads(self.rp("goal", "gaps", "gov", "--json").stdout)
+        self.assertTrue(any(g["kind"] == "parked_prereq" for g in gaps_linked["projects"][0]["gaps"]))
+
+        # Unlink parked task from active goal -> no longer blocks goal verify!
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "un.obs", "unneed", root_id, obs_tid)
+        gaps_unlinked = json.loads(self.rp("goal", "gaps", "gov", "--json").stdout)
+        self.assertFalse(any(g["task"] == obs_tid for g in gaps_unlinked["projects"][0]["gaps"]))
+        cv2 = json.loads(self.rp("goal", "converge", "gov", "--json").stdout)
+        self.assertEqual(len(cv2["parked"]), 1)
+        self.assertEqual(cv2["parked"][0]["disposition"], "superseded")
+
+        # Complete active task and approve root goal -> goal verify --strict exits 0 despite parked item!
+        self.complete_leaf(proj, w, init_tid, "Ran CI workflow check.", "CI workflow passed cleanly.")
+        self.submit_and_approve(proj, w, "peer", root_id, "CI build verified.", "Peer approved CI goal.")
+        v_ok = self.rp("goal", "verify", "gov", "--strict", "--json")
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        self.assertTrue(json.loads(v_ok.stdout)["verified"])
+
+        # Bounded corrective breaker: max-corrective 2 allows 2 appends and blocks 3rd without --force
+        for i in (1, 2):
+            ap = self.rp("goal", "converge", "gov", "--append", root_id,
+                         "--type", "partial", "--severity", "medium",
+                         "--source", f"audit-{i}", "--evidence", f"Missing check {i} in handler",
+                         "--work", f"Add check {i}", "--done", f"Check {i} passes",
+                         "--max-corrective", "2", "--agent", w)
+            self.assertEqual(ap.returncode, 0, ap.stderr)
+        blocked = self.rp("goal", "converge", "gov", "--append", root_id,
+                          "--type", "partial", "--severity", "medium",
+                          "--source", "audit-3", "--evidence", "Missing check 3 in handler",
+                          "--work", "Add check 3", "--done", "Check 3 passes",
+                          "--max-corrective", "2", "--agent", w)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("budget exhausted", blocked.stderr)
+
+        v_esc = self.rp("goal", "verify", "gov", "--max-corrective", "2", "--json")
+        self.assertNotEqual(v_esc.returncode, 0)
+        self.assertTrue(json.loads(v_esc.stdout)["escalate"])
+
+        forced = self.rp("goal", "converge", "gov", "--append", root_id,
+                         "--type", "partial", "--severity", "medium",
+                         "--source", "audit-3", "--evidence", "Owner authorized round 3",
+                         "--work", "Add check 3", "--done", "Check 3 passes",
+                         "--max-corrective", "2", "--force", "--agent", w)
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
