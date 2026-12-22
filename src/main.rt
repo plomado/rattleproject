@@ -47,7 +47,7 @@ Commands:
   find QUERY [--json] [--project SELECTOR]
                            Search event text across all managed projects
   doctor [--json]          Check CLI, config, links, README task IDs, and log integrity
-  path SELECTOR            Print the resolved target directory for a project
+  path SELECTOR            Print the resolved project directory (local or link target)
   head SELECTOR            Verify and print just the 64-char hex head for a project
   goal <subcmd>            Closed-loop goals: status|gaps|verify|next|add|decompose|converge
   run PROJECT [--] <args...>
@@ -1289,7 +1289,7 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         for t in &claims {
             let short = &t.task[..t.task.len().min(12)];
             let handoff_note = if t.handoff.is_empty() { String::new() } else { format!(" — handoff: {}", t.handoff) };
-            println!("  - {} · {} ({}) {}{}", t.project, short, t.owner, t.title, handoff_note);
+            println!("  - {} · {} [{}] ({}) {}{}", t.project, short, t.priority, t.owner, t.title, handoff_note);
         }
     }
     if !blocked.is_empty() {

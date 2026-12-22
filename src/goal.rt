@@ -48,6 +48,7 @@ struct GoalAction {
     root_goal: String,
     root_title: String,
     unlocks: String,
+    owner: String,
     handoff: String,
 }
 
@@ -489,7 +490,7 @@ fn discover_gaps(g: &ProjectGraph, strict: bool) -> Vec<Gap> {
                     }
                 }
             }
-        } else if goal_count > 0 && !reachable.contains(&n.id) {
+        } else if goal_count > 0 && !reachable.contains(&n.id) && n.hold.is_empty() {
             gaps.push(Gap {
                 kind: "orphan_task".to_string(),
                 task: n.id.clone(),
@@ -542,6 +543,7 @@ fn deepest_action(
             root_goal: root.id.clone(),
             root_title: root.title.clone(),
             unlocks: parent_title.to_string(),
+            owner: node.owner.clone(),
             handoff: node.handoff.clone(),
         });
     }
@@ -561,7 +563,7 @@ fn deepest_action(
     if matches!(st, "open" | "review" | "claimed") {
         let verb = match st {
             "review" => "review",
-            "claimed" => "resume",
+            "claimed" => "claimed",
             _ => "claim",
         };
         return Some(GoalAction {
@@ -572,6 +574,7 @@ fn deepest_action(
             root_goal: root.id.clone(),
             root_title: root.title.clone(),
             unlocks: parent_title.to_string(),
+            owner: node.owner.clone(),
             handoff: node.handoff.clone(),
         });
     }
@@ -713,6 +716,11 @@ fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool), 
         match a.as_str() {
             "--json" => as_json = true,
             "--strict" => strict = true,
+            "--all" => {
+                if sel.is_some() {
+                    return Err("Use either SELECTOR or --all, not both.".to_string());
+                }
+            }
             other if other.starts_with('-') => return Err(format!("Unknown option: {}", other)),
             other => {
                 if sel.is_some() {
@@ -967,6 +975,7 @@ fn cmd_goal_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
                     ("unlocks".to_string(), Value::Str(a.unlocks.clone())),
                     ("rootGoal".to_string(), Value::Str(a.root_goal.clone())),
                     ("rootTitle".to_string(), Value::Str(a.root_title.clone())),
+                    ("owner".to_string(), Value::Str(a.owner.clone())),
                     ("handoff".to_string(), Value::Str(a.handoff.clone())),
                 ])
             })
@@ -982,9 +991,14 @@ fn cmd_goal_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
     for (rel, a) in &actions {
         let short = &a.task[..a.task.len().min(12)];
         let handoff = if a.handoff.is_empty() { String::new() } else { format!(" (handoff: {})", a.handoff) };
+        let action_label = if a.action == "claimed" && !a.owner.is_empty() {
+            format!("claimed by {}", a.owner)
+        } else {
+            a.action.clone()
+        };
         println!(
             "  [{}] {} · {} [{}] {}  (unlocks: {}){}",
-            a.priority, rel, short, a.action, a.title, a.unlocks, handoff
+            a.priority, rel, short, action_label, a.title, a.unlocks, handoff
         );
     }
     Ok(())
