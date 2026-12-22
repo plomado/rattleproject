@@ -1,0 +1,1617 @@
+#![dialect(Rust)]
+mod config;
+mod json;
+mod render;
+mod rt;
+mod rules;
+mod version;
+
+use config::{Config, ProjectEntry, LINK_FILE, LOG_NAME};
+use json::Value;
+use render::InitValues;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+
+const HELP_TEXT: &str = "rattleproject — multi-project workspace CLI layered one-way on top of rattletassk.
+
+Zero third-party dependencies. Walks upward to find .rattleproject.json automatically.
+Never edits project.jsonl directly; delegates log operations to rattletassk.
+
+Global options (before command):
+  --root DIR            Override workspace root directory
+  -V, --version         Show version
+  -h, --help            Show this help
+
+Commands:
+  init [PATH] [flags]      Create a new project with README.md and project.jsonl
+  adopt PATH [flags]       Initialize project.jsonl in an existing folder (keeps README.md)
+  link PATH TARGET_DIR [--preview] [--relative]
+                           Link PATH to an external project.jsonl directory
+  unlink PATH              Remove .rattleproject-link.json (leaves target untouched)
+  verify [SELECTOR | --all]
+                           Verify one project or every discovered Rattletassk project
+  status [--json] [--managed] [--group GROUP]
+                           Show read-only status across local and linked projects
+  next [--json] [--priority high|normal|low] [--project SELECTOR] [--all]
+                           Rank eligible tasks across all managed projects
+  brief [SELECTOR] [--json]
+                           Workspace-wide AI briefing (or single-project rattletassk brief)
+  blocked [--json] [--project SELECTOR]
+                           List held or dependency-blocked tasks across projects
+  reviews [--json]         List pending reviews across projects
+  find QUERY [--json] [--project SELECTOR]
+                           Search event text across all managed projects
+  doctor [--json]          Check CLI, config, links, README task IDs, and log integrity
+  run PROJECT [--] <args...>
+                           Exec rattletassk directly inside PROJECT (or its link target)
+
+Flags for init / adopt:
+  -i, --interactive   Guided prompts on stderr with confirmation before writing
+  --preview           Validate and print planned output without creating files
+  --group GROUP       Group folder or 1-based index (configured grouped workspaces)
+  --name SLUG         Folder slug without date (dated grouped workspaces)
+  --date YYYY-MM-DD   Start date for dated grouped workspaces (default: local today)
+  --title TITLE       Project title (adopt defaults to first '# Heading' in README.md)
+  --purpose TEXT      Who benefits and what the project should accomplish
+  --next TEXT         First concrete action
+  --done TEXT         Observable completion criterion
+  --status TEXT       Short status for init README (default: Planned)
+  --result TEXT       Initial result text for init README (default: No result yet.)
+  --handoff TEXT      Optional handoff note for init README
+
+Keep secrets and credentials out of flags, prompts, and logs.";
+
+#[derive(Default)]
+struct FlagSet {
+    wizard: bool,
+    preview: bool,
+    values: BTreeMap<String, String>,
+}
+
+fn is_value_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--group" | "--name" | "--title" | "--purpose" | "--next"
+            | "--done" | "--date" | "--status" | "--result" | "--handoff"
+    )
+}
+
+fn parse_flags(args: &[String]) -> Result<(bool, FlagSet), String> {
+    let mut fs = FlagSet::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-h" || arg == "--help" {
+            return Ok((true, fs));
+        }
+        if arg == "-i" || arg == "--interactive" {
+            fs.wizard = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--preview" {
+            fs.preview = true;
+            i += 1;
+            continue;
+        }
+        if is_value_flag(arg) {
+            if i + 1 >= args.len() {
+                return Err(format!("Missing value for {}", arg));
+            }
+            let val = &args[i + 1];
+            if val.starts_with("--") || val == "-i" || val == "-h" {
+                return Err(format!("Missing value for {}", arg));
+            }
+            if val.is_empty() {
+                return Err(format!("Empty value for {}", arg));
+            }
+            let key = arg[2..].to_string();
+            if fs.values.contains_key(&key) {
+                return Err(format!("Duplicate {}", arg));
+            }
+            fs.values.insert(key, val.clone());
+            i += 2;
+            continue;
+        }
+        return Err(format!("Unknown argument: {}. See --help.", arg));
+    }
+    Ok((false, fs))
+}
+
+fn today_ymd() -> String {
+    // Compute UTC calendar date from UNIX_EPOCH using Howard Hinnant's civil algorithm.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+fn validate_field(key: &str, value: &str, groups: Option<&[String]>) -> Result<String, String> {
+    if key == "handoff" && value.is_empty() {
+        return Ok(String::new());
+    }
+    if value.trim().is_empty() || config::has_control_chars(value) {
+        return Err(format!("Supply one nonblank line for --{}. See --help.", key));
+    }
+    if key == "group" {
+        let gs = groups.unwrap_or(&[]);
+        if let Ok(idx) = value.parse::<usize>() {
+            if idx >= 1 && idx <= gs.len() {
+                return Ok(gs[idx - 1].clone());
+            }
+        }
+        for g in gs {
+            if g == value {
+                return Ok(g.clone());
+            }
+        }
+        return Err(format!("Choose one of the configured groups ({}).", gs.join(", ")));
+    }
+    if key == "name" && !config::valid_name(value) {
+        return Err("Use up to 80 lowercase letters or digits separated by single hyphens.".to_string());
+    }
+    if key == "date" && !config::valid_date(value) {
+        return Err("Enter a real calendar date in YYYY-MM-DD format.".to_string());
+    }
+    Ok(value.to_string())
+}
+
+fn ask(prompt: &str) -> Result<String, String> {
+    eprint!("{} ", prompt);
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let n = io::stdin().read_line(&mut line)
+        .map_err(|e| format!("Cannot read input: {}", e))?;
+    if n == 0 {
+        return Err("Input ended. Nothing created.".to_string());
+    }
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn resolve_field(
+    values: &mut BTreeMap<String, String>,
+    key: &str,
+    question: &str,
+    default: &str,
+    wizard: bool,
+    groups: Option<&[String]>,
+) -> Result<String, String> {
+    let mut current = values.get(key).cloned().unwrap_or_default();
+    if !wizard && current.is_empty() {
+        current = default.to_string();
+    }
+    loop {
+        if current.is_empty() && wizard {
+            let prompt = if default.is_empty() {
+                question.to_string()
+            } else {
+                format!("{} [{}]", question, default)
+            };
+            let answer = ask(&prompt)?;
+            current = if answer.is_empty() { default.to_string() } else { answer };
+        }
+        match validate_field(key, &current, groups) {
+            Ok(resolved) => {
+                values.insert(key.to_string(), resolved.clone());
+                return Ok(resolved);
+            }
+            Err(err) => {
+                if !wizard {
+                    return Err(err);
+                }
+                eprintln!("{}", err);
+                current.clear();
+            }
+        }
+    }
+}
+
+fn load_template_text(root: &Path, cfg: &Config) -> Result<String, String> {
+    if let Some(rel) = &cfg.readme_template {
+        let p = root.join(rel);
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|_| format!("Configured readmeTemplate not found: {}", p.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!("Configured readmeTemplate must be a regular file: {}", p.display()));
+        }
+        return fs::read_to_string(&p)
+            .map_err(|e| format!("Cannot read template {}: {}", p.display(), e));
+    }
+    Ok(render::DEFAULT_TEMPLATE.to_string())
+}
+
+fn init_log(dir: &Path, values: &InitValues) -> Result<String, String> {
+    let log_path = dir.join(LOG_NAME);
+    if config::path_lexists(&log_path) {
+        return Err(format!("{} already exists. Refusing to overwrite.", LOG_NAME));
+    }
+    let worker = rt::rt(&["worker", "rattleproject"], Some(dir))?.trim().to_string();
+    if worker.is_empty() {
+        return Err("rattletassk worker returned an empty identity.".to_string());
+    }
+    let init_out = rt::rt(&["--agent", &worker, "--at", "root", "--request", "init.001", "init", &values.title], Some(dir))?;
+    let init_ev = json::parse(&init_out).map_err(|e| format!("Invalid init receipt JSON: {}", e))?;
+    let init_id = init_ev.get("id").and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing event id in init receipt.".to_string())?;
+    let goal_text = format!("{} Done when: {}", values.purpose, values.done);
+    let goal_out = rt::rt(&["--agent", &worker, "--at", init_id, "--request", "init.002", "goal", &goal_text], Some(dir))?;
+    let goal_ev = json::parse(&goal_out).map_err(|e| format!("Invalid goal receipt JSON: {}", e))?;
+    let goal_id = goal_ev.get("id").and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing event id in goal receipt.".to_string())?;
+    let task_out = rt::rt(
+        &["--agent", &worker, "--at", goal_id, "--request", "init.003", "create", &values.next, &values.done],
+        Some(dir),
+    )?;
+    let task_ev = json::parse(&task_out).map_err(|e| format!("Invalid create receipt JSON: {}", e))?;
+    let task_id = task_ev.get("task").and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing task id in create receipt.".to_string())?
+        .to_string();
+    if !render::is_hex32(&task_id) {
+        return Err(format!("Invalid task ID returned by rattletassk: {}", task_id));
+    }
+    let (seq, _, raw) = rt::fetch_verify(dir)?;
+    if seq != 3 {
+        return Err(format!("Expected OK 3 after initialization, got: {}", raw));
+    }
+    Ok(task_id)
+}
+
+fn cleanup_failed_init_dir(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == LOG_NAME || (name.starts_with(".rattleproject-") && name.ends_with(".tmp")) {
+                let _ = fs::remove_file(item.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+fn cmd_init(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (pos_path, flag_args) = if !args.is_empty() && !args[0].starts_with('-') {
+        (Some(config::check_clean_relpath(&args[0])?), &args[1..])
+    } else {
+        (None, args)
+    };
+    let (help, mut fs) = parse_flags(flag_args)?;
+    if help {
+        println!("{}", HELP_TEXT);
+        return Ok(());
+    }
+    let template_text = load_template_text(root, cfg)?;
+    if fs.wizard {
+        eprintln!("New project in {}", root.display());
+        eprintln!("Use one line per answer. Skip secrets and private details. Enter accepts defaults.");
+    }
+
+    let grouped_dated = cfg.groups.is_some() && cfg.dated_folders && pos_path.is_none();
+    let (rel_folder, leaf, date_val) = if grouped_dated {
+        let groups = cfg.groups.as_deref().unwrap_or(&[]);
+        let listed: Vec<String> = groups.iter().enumerate().map(|(i, g)| format!("{} {}", i + 1, g)).collect();
+        let prompt = format!("Group ({})?", listed.join(", "));
+        let group = resolve_field(&mut fs.values, "group", &prompt, "", fs.wizard, Some(groups))?;
+        let gpath = root.join(&group);
+        let gmeta = fs::symlink_metadata(&gpath)
+            .map_err(|_| format!("Expected a real {} directory.", group))?;
+        if gmeta.file_type().is_symlink() || !gmeta.file_type().is_dir() {
+            return Err(format!("Expected a real {} directory.", group));
+        }
+        let name = resolve_field(&mut fs.values, "name", "What short folder name should we use (e.g. garden-plan)?", "", fs.wizard, None)?;
+        let today = today_ymd();
+        let date = resolve_field(&mut fs.values, "date", "When does the project start (YYYY-MM-DD)?", &today, fs.wizard, None)?;
+        let leaf = format!("{}-{}", date, name);
+        let rel = format!("{}/{}", group, leaf);
+        (rel, leaf, date)
+    } else {
+        for forbidden in ["group", "name"] {
+            if fs.values.contains_key(forbidden) {
+                return Err(format!("--{} is only used in grouped dated workspaces.", forbidden));
+            }
+        }
+        let rel = match pos_path {
+            Some(p) => p,
+            None => {
+                if !fs.wizard {
+                    return Err("Provide a relative project PATH (or configure groups/datedFolders). See --help.".to_string());
+                }
+                config::check_clean_relpath(&ask("Project relative path (e.g. my-project)?")?)?
+            }
+        };
+        let today = today_ymd();
+        let date = match fs.values.get("date") {
+            Some(d) => validate_field("date", d, None)?,
+            None => today,
+        };
+        let leaf = Path::new(&rel).file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("Invalid relative path: {}", rel))?;
+        if config::path_lexists(&root.join(&rel)) {
+            return Err(format!("{} already exists.", rel));
+        }
+        (rel, leaf, date)
+    };
+
+    let mut iv = InitValues {
+        title: resolve_field(&mut fs.values, "title", "What title should readers see?", "", fs.wizard, None)?,
+        purpose: resolve_field(&mut fs.values, "purpose", "What should this accomplish, and for whom?", "", fs.wizard, None)?,
+        status: resolve_field(&mut fs.values, "status", "What is the current status?", "Planned", fs.wizard, None)?,
+        result: resolve_field(&mut fs.values, "result", "What result can someone review today?", "No result yet.", fs.wizard, None)?,
+        next: resolve_field(&mut fs.values, "next", "What should happen next?", "", fs.wizard, None)?,
+        done: resolve_field(&mut fs.values, "done", "What observable outcome will mean it is done?", "", fs.wizard, None)?,
+        date: date_val,
+        handoff: resolve_field(&mut fs.values, "handoff", "Anything needed to resume later? (Enter to skip)", "", fs.wizard, None)?,
+    };
+    if iv.handoff.is_empty() {
+        iv.handoff = String::new();
+    }
+
+    let preview_readme = render::render_readme(&template_text, &iv, None)?;
+    let version = rt::check_cli()?;
+    let dest = root.join(&rel_folder);
+
+    if fs.wizard || fs.preview {
+        eprintln!(
+            "\nPreview of {}/README.md\n\n{}\nInitialize {} using {}.",
+            rel_folder,
+            preview_readme,
+            dest.join(LOG_NAME).display(),
+            version
+        );
+        if fs.preview {
+            return Ok(());
+        }
+        let ans = ask("Create this project? [y/N]")?;
+        if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            eprintln!("Cancelled. Nothing created.");
+            return Ok(());
+        }
+    }
+
+    // Ensure parent directory exists for nested zero-config paths.
+    if let Some(parent) = dest.parent() {
+        if parent != root {
+            if !parent.exists() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot create parent directory {}: {}", parent.display(), e))?;
+            }
+            let pmeta = fs::symlink_metadata(parent)
+                .map_err(|e| format!("Invalid parent directory {}: {}", parent.display(), e))?;
+            if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+                return Err(format!("Invalid parent directory: {}", parent.display()));
+            }
+        }
+    }
+
+    // Serialize directory claiming across groups using flock on the workspace root directory.
+    let root_lock = rt::open_dir_nofollow(root)?;
+    if let Err(e) = root_lock.try_lock() {
+        if matches!(e, fs::TryLockError::WouldBlock) {
+            return Err("Another rattleproject init is claiming a folder. Retry shortly.".to_string());
+        }
+        return Err(format!("Cannot lock workspace root {}: {}", root.display(), e));
+    }
+
+    let create_res = (|| -> Result<(), String> {
+        if grouped_dated {
+            if config::path_lexists(&root.join(&leaf)) {
+                return Err(format!("./{} already exists.", leaf));
+            }
+            if let Some(groups) = &cfg.groups {
+                for g in groups {
+                    let gpath = root.join(g);
+                    if let Ok(m) = fs::symlink_metadata(&gpath) {
+                        if !m.file_type().is_symlink() && config::path_lexists(&gpath.join(&leaf)) {
+                            return Err(format!("{}/{} already exists.", g, leaf));
+                        }
+                    }
+                }
+            }
+        } else if config::path_lexists(&dest) {
+            return Err(format!("{} already exists.", rel_folder));
+        }
+        fs::create_dir(&dest)
+            .map_err(|e| format!("Cannot create {}: {}", dest.display(), e))?;
+        Ok(())
+    })();
+
+    let _ = root_lock.unlock();
+    drop(root_lock);
+    create_res?;
+
+    let init_res = (|| -> Result<String, String> {
+        let dir_lock = rt::open_dir_nofollow(&dest)?;
+        dir_lock.try_lock()
+            .map_err(|_| format!("Cannot lock new project directory {}.", rel_folder))?;
+        if config::path_lexists(&dest.join("README.md")) {
+            return Err("README.md already exists. Refusing to overwrite.".to_string());
+        }
+        let task_id = init_log(&dest, &iv)?;
+        let final_readme = render::render_readme(&template_text, &iv, Some(&task_id))?;
+        rt::publish_file_atomic(&dest, "README.md", &final_readme)?;
+        let _ = dir_lock.unlock();
+        Ok(task_id)
+    })();
+
+    match init_res {
+        Ok(task_id) => {
+            println!(
+                "Created {}/README.md · Verified Rattletassk {} and task {}.",
+                rel_folder, LOG_NAME, task_id
+            );
+            Ok(())
+        }
+        Err(err) => {
+            cleanup_failed_init_dir(&dest);
+            Err(err)
+        }
+    }
+}
+
+fn cmd_adopt(root: &Path, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("{}", HELP_TEXT);
+        return Ok(());
+    }
+    let rel_folder = config::check_clean_relpath(&args[0])?;
+    let (help, mut fs) = parse_flags(&args[1..])?;
+    if help {
+        println!("{}", HELP_TEXT);
+        return Ok(());
+    }
+    for forbidden in ["group", "name", "date", "status", "result", "handoff"] {
+        if fs.values.contains_key(forbidden) {
+            return Err(format!("--{} is not used with adopt.", forbidden));
+        }
+    }
+    let dest = root.join(&rel_folder);
+    let meta = fs::symlink_metadata(&dest)
+        .map_err(|_| format!("Expected an existing non-symlink directory: {}", rel_folder))?;
+    let is_dir = meta.file_type().is_dir() && !meta.file_type().is_symlink();
+    let has_log = config::path_lexists(&dest.join(LOG_NAME));
+    let has_link = config::path_lexists(&dest.join(LINK_FILE));
+    if !is_dir {
+        return Err(format!("Expected an existing non-symlink directory: {}", rel_folder));
+    }
+    if has_log {
+        return Err(format!("{}/{} already exists. Refusing to overwrite.", rel_folder, LOG_NAME));
+    }
+    if has_link {
+        return Err(format!("{}/{} already exists.", rel_folder, LINK_FILE));
+    }
+    if !config::can_adopt_dir(is_dir, has_log, has_link) {
+        return Err(format!("Cannot adopt {}.", rel_folder));
+    }
+
+    let dir_lock = rt::open_dir_nofollow(&dest)?;
+    dir_lock.try_lock()
+        .map_err(|_| format!("Directory {} is currently locked by another process.", rel_folder))?;
+
+    let default_title = render::readme_heading(&dest.join("README.md"));
+    let iv = InitValues {
+        title: resolve_field(&mut fs.values, "title", "What title should readers see?", &default_title, fs.wizard, None)?,
+        purpose: resolve_field(&mut fs.values, "purpose", "What should this accomplish, and for whom?", "", fs.wizard, None)?,
+        next: resolve_field(&mut fs.values, "next", "What should happen next?", "", fs.wizard, None)?,
+        done: resolve_field(&mut fs.values, "done", "What observable outcome will mean it is done?", "", fs.wizard, None)?,
+        ..InitValues::default()
+    };
+
+    let version = rt::check_cli()?;
+    if fs.wizard || fs.preview {
+        eprintln!(
+            "\nAdopt {}\nInitialize {} using {} (README.md and existing files left untouched).\n  Title: {}\n  Goal:  {} Done when: {}\n  First: {}",
+            rel_folder, dest.join(LOG_NAME).display(), version, iv.title, iv.purpose, iv.done, iv.next
+        );
+        if fs.preview {
+            return Ok(());
+        }
+        let ans = ask("Adopt this project? [y/N]")?;
+        if !matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            eprintln!("Cancelled. Nothing created.");
+            return Ok(());
+        }
+    }
+
+    match init_log(&dest, &iv) {
+        Ok(task_id) => {
+            let _ = dir_lock.unlock();
+            println!(
+                "Adopted {} · Initialized Rattletassk {} and task {}.",
+                rel_folder, LOG_NAME, task_id
+            );
+            println!("Optional README line: {}", render::log_line(Some(&task_id)));
+            Ok(())
+        }
+        Err(err) => {
+            if config::path_lexists(&dest.join(LOG_NAME)) {
+                let _ = fs::remove_file(dest.join(LOG_NAME));
+            }
+            let _ = dir_lock.unlock();
+            Err(err)
+        }
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn cmd_link(root: &Path, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("{}", HELP_TEXT);
+        return Ok(());
+    }
+    let mut preview = false;
+    let mut relative = false;
+    let mut pos = Vec::new();
+    for a in args {
+        if a == "--preview" {
+            preview = true;
+        } else if a == "--relative" {
+            relative = true;
+        } else if a.starts_with('-') {
+            return Err(format!("Unknown option for link: {}", a));
+        } else {
+            pos.push(a.as_str());
+        }
+    }
+    if pos.len() != 2 {
+        return Err("Use: rattleproject link PATH TARGET_DIR [--preview] [--relative]".to_string());
+    }
+    let rel_folder = config::check_clean_relpath(pos[0])?;
+    if config::has_control_chars(pos[1]) {
+        return Err("Invalid control character in TARGET_DIR.".to_string());
+    }
+    let target_raw = expand_tilde(pos[1]);
+    let tmeta = fs::symlink_metadata(&target_raw)
+        .map_err(|_| format!("Target directory does not exist: {}", target_raw.display()))?;
+    if tmeta.file_type().is_symlink() || !tmeta.file_type().is_dir() {
+        return Err(format!("Target directory does not exist or is a symlink: {}", target_raw.display()));
+    }
+    let target = fs::canonicalize(&target_raw)
+        .map_err(|e| format!("Cannot resolve target {}: {}", target_raw.display(), e))?;
+
+    let project_dir = root.join(&rel_folder);
+    let pmeta = fs::symlink_metadata(&project_dir)
+        .map_err(|_| format!("Expected an existing non-symlink project directory: {}", rel_folder))?;
+    if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+        return Err(format!("Expected an existing non-symlink project directory: {}", rel_folder));
+    }
+    let has_log = config::path_lexists(&project_dir.join(LOG_NAME));
+    let has_link = config::path_lexists(&project_dir.join(LINK_FILE));
+    if !config::can_create_link(has_log, has_link) {
+        if has_log {
+            return Err(format!("{}/{} already exists. Refusing to create ambiguous link.", rel_folder, LOG_NAME));
+        }
+        return Err(format!("{}/{} already exists. Refusing to overwrite.", rel_folder, LINK_FILE));
+    }
+
+    rt::check_cli()?;
+    config::check_regular_file(&target.join(LOG_NAME), "target Rattletassk log")?;
+    let (_, _, verify_raw) = rt::fetch_verify(&target)?;
+
+    let stored_target = if relative {
+        let p_canon = fs::canonicalize(&project_dir)
+            .map_err(|e| format!("Cannot resolve {}: {}", project_dir.display(), e))?;
+        config::relative_path_between(&p_canon, &target)?
+    } else {
+        target.to_string_lossy().into_owned()
+    };
+    let payload_val = Value::Obj(vec![
+        ("version".to_string(), Value::Int(1)),
+        ("target".to_string(), Value::Str(stored_target.clone())),
+    ]);
+    let payload = format!("{}\n", json::to_json_pretty(&payload_val));
+
+    if preview {
+        eprintln!("Preview link {}/{} -> {} ({})", rel_folder, LINK_FILE, stored_target, verify_raw);
+        return Ok(());
+    }
+
+    let dir_lock = rt::open_dir_nofollow(&project_dir)?;
+    dir_lock.try_lock()
+        .map_err(|_| format!("Directory {} is currently locked.", rel_folder))?;
+    if config::path_lexists(&project_dir.join(LOG_NAME)) || config::path_lexists(&project_dir.join(LINK_FILE)) {
+        return Err("Project directory changed before writing link.".to_string());
+    }
+    rt::publish_file_atomic(&project_dir, LINK_FILE, &payload)?;
+    let _ = dir_lock.unlock();
+    println!("Linked {} -> {} ({}).", rel_folder, stored_target, verify_raw);
+    Ok(())
+}
+
+fn cmd_unlink(root: &Path, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject unlink PATH".to_string());
+    }
+    let rel_folder = config::check_clean_relpath(&args[0])?;
+    let project_dir = root.join(&rel_folder);
+    let link_path = project_dir.join(LINK_FILE);
+    if !config::path_lexists(&link_path) {
+        return Err(format!("No {} found in {}.", LINK_FILE, rel_folder));
+    }
+    config::check_regular_file(&link_path, "link file .rattleproject-link.json")?;
+    let target_note = config::read_link(&project_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "(unresolved target)".to_string());
+    fs::remove_file(&link_path)
+        .map_err(|e| format!("Cannot remove {}: {}", link_path.display(), e))?;
+    let df = rt::open_dir_nofollow(&project_dir)?;
+    let _ = df.sync_all();
+    println!("Unlinked {} (target {} left untouched).", rel_folder, target_note);
+    Ok(())
+}
+
+fn verify_one_entry(entry: &ProjectEntry) -> Result<(String, Option<String>, PathBuf, bool), String> {
+    let (target_dir, linked) = config::resolve_managed_target(entry)?;
+    let readme_task = if linked {
+        None
+    } else {
+        render::extract_readme_task_id(&entry.path.join("README.md"))?
+    };
+    let (_, _, verify_out) = rt::fetch_verify(&target_dir)?;
+    if let Some(ref tid) = readme_task {
+        let list_val = rt::fetch_json(&["list", "--json"], &target_dir)?;
+        let tasks = list_val.get("tasks").and_then(|v| v.as_arr())
+            .ok_or_else(|| "Unexpected rattletassk list --json shape.".to_string())?;
+        let found = tasks.iter().any(|item| item.get("task").and_then(|v| v.as_str()) == Some(tid.as_str()));
+        if !found {
+            return Err(format!("Task {} referenced in README.md was not found in {}.", tid, LOG_NAME));
+        }
+    }
+    Ok((verify_out, readme_task, target_dir, linked))
+}
+
+fn cmd_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err("Use: rattleproject verify [SELECTOR | --all]".to_string());
+    }
+    rt::check_cli()?;
+    let target = &args[0];
+    if target == "--all" {
+        let entries = config::discover_projects(root, cfg, false)?;
+        if entries.is_empty() {
+            return Err(format!("No Rattletassk projects ({} or {}) found.", LOG_NAME, LINK_FILE));
+        }
+        let results: Vec<(String, Result<(String, Option<String>, PathBuf, bool), String>)> =
+            thread::scope(|s| {
+                let handles: Vec<_> = entries
+                    .iter()
+                    .map(|e| s.spawn(move || (e.rel.clone(), verify_one_entry(e))))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        let mut failures = 0usize;
+        for (rel, res) in results {
+            match res {
+                Ok((verify_out, task_id, target_dir, linked)) => {
+                    let arrow = if linked { format!(" -> {}", target_dir.display()) } else { String::new() };
+                    match task_id {
+                        Some(tid) => println!("Verified {} in {}{} ({}).", tid, rel, arrow, verify_out),
+                        None => println!("Verified {}{}/{} ({}).", rel, arrow, LOG_NAME, verify_out),
+                    }
+                }
+                Err(err) => {
+                    failures += 1;
+                    eprintln!("FAILED {}: {}", rel, err);
+                }
+            }
+        }
+        if failures > 0 {
+            return Err(format!("{} of {} Rattletassk project(s) failed verification.", failures, entries.len()));
+        }
+        println!("Verified {} Rattletassk project(s).", entries.len());
+        return Ok(());
+    }
+
+    let entries = config::discover_projects(root, cfg, false)?;
+    let chosen = match config::select_project(&entries, target) {
+        Ok(e) => e.clone(),
+        Err(_) => {
+            let rel = config::check_clean_relpath(target)?;
+            let p = root.join(&rel);
+            let m = fs::symlink_metadata(&p)
+                .map_err(|_| format!("Expected a non-symlink project directory: {}", rel))?;
+            if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                return Err(format!("Expected a non-symlink project directory: {}", rel));
+            }
+            ProjectEntry {
+                rel,
+                has_log: config::path_lexists(&p.join(LOG_NAME)),
+                has_link: config::path_lexists(&p.join(LINK_FILE)),
+                path: p,
+                group: None,
+            }
+        }
+    };
+    let (verify_out, task_id, target_dir, linked) = verify_one_entry(&chosen)?;
+    let arrow = if linked { format!(" -> {}", target_dir.display()) } else { String::new() };
+    match task_id {
+        Some(tid) => println!("Verified {} in {}{} ({}).", tid, chosen.rel, arrow, verify_out),
+        None => println!("Verified {}{}/{} ({}).", chosen.rel, arrow, LOG_NAME, verify_out),
+    }
+    Ok(())
+}
+
+struct LoadedProject {
+    entry: ProjectEntry,
+    linked: bool,
+    target_dir: Option<PathBuf>,
+    brief: Option<Value>,
+    error: Option<String>,
+}
+
+fn load_projects_parallel(entries: &[ProjectEntry]) -> Vec<LoadedProject> {
+    let rt_ok = rt::rattletassk_bin().is_ok();
+    thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                s.spawn(move || {
+                    if !e.has_log && !e.has_link {
+                        return LoadedProject {
+                            entry: e.clone(),
+                            linked: false,
+                            target_dir: None,
+                            brief: None,
+                            error: None,
+                        };
+                    }
+                    if !rt_ok {
+                        return LoadedProject {
+                            entry: e.clone(),
+                            linked: false,
+                            target_dir: None,
+                            brief: None,
+                            error: Some("rattletassk CLI not on PATH".to_string()),
+                        };
+                    }
+                    match config::resolve_managed_target(e) {
+                        Ok((tdir, linked)) => match rt::fetch_brief(&tdir) {
+                            Ok(val) => LoadedProject {
+                                entry: e.clone(),
+                                linked,
+                                target_dir: Some(tdir),
+                                brief: Some(val),
+                                error: None,
+                            },
+                            Err(err) => LoadedProject {
+                                entry: e.clone(),
+                                linked,
+                                target_dir: Some(tdir),
+                                brief: None,
+                                error: Some(err),
+                            },
+                        },
+                        Err(err) => LoadedProject {
+                            entry: e.clone(),
+                            linked: e.has_link,
+                            target_dir: None,
+                            brief: None,
+                            error: Some(err),
+                        },
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}
+
+fn get_str<'a>(val: &'a Value, key: &str) -> &'a str {
+    val.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn get_i64(val: &Value, key: &str) -> i64 {
+    val.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+fn cmd_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut managed_only = false;
+    let mut group_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { as_json = true; i += 1; }
+            "--managed" => { managed_only = true; i += 1; }
+            "--group" => {
+                if i + 1 >= args.len() { return Err("Missing value for --group".to_string()); }
+                group_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return Err(format!("Unknown option for status: {}. Use status [--json] [--managed] [--group GROUP].", other)),
+        }
+    }
+    let include_untracked = cfg.groups.is_some() && !managed_only;
+    let mut entries = config::discover_projects(root, cfg, include_untracked)?;
+    if let Some(ref gf) = group_filter {
+        entries.retain(|e| e.group.as_deref() == Some(gf.as_str()) || e.rel.starts_with(gf.as_str()));
+    }
+    let loaded = load_projects_parallel(&entries);
+
+    if as_json {
+        let mut rows = Vec::new();
+        for lp in &loaded {
+            let is_rt = lp.entry.has_log || lp.entry.has_link;
+            let has_readme = lp.entry.path.join("README.md").is_file();
+            let mut obj = vec![
+                ("path".to_string(), Value::Str(lp.entry.rel.clone())),
+                ("group".to_string(), json::opt_str(lp.entry.group.as_deref())),
+                ("readme".to_string(), Value::Bool(has_readme)),
+                ("rattletassk".to_string(), Value::Bool(is_rt)),
+                ("linked".to_string(), Value::Bool(lp.linked)),
+                ("target".to_string(), json::opt_str(lp.target_dir.as_deref().map(|p| p.to_str().unwrap_or("")))),
+            ];
+            if is_rt {
+                if let Some(ref b) = lp.brief {
+                    obj.push(("verified".to_string(), Value::Bool(true)));
+                    obj.push(("events".to_string(), Value::Int(get_i64(b, "events"))));
+                    obj.push(("head".to_string(), Value::Str(get_str(b, "head").to_string())));
+                    obj.push(("counts".to_string(), b.get("counts").cloned().unwrap_or(Value::Null)));
+                    obj.push(("error".to_string(), Value::Null));
+                } else {
+                    obj.push(("verified".to_string(), Value::Bool(false)));
+                    obj.push(("events".to_string(), Value::Null));
+                    obj.push(("head".to_string(), Value::Null));
+                    obj.push(("counts".to_string(), Value::Null));
+                    obj.push(("error".to_string(), json::opt_str(lp.error.as_deref())));
+                }
+            } else {
+                obj.push(("verified".to_string(), Value::Null));
+                obj.push(("events".to_string(), Value::Null));
+                obj.push(("head".to_string(), Value::Null));
+                obj.push(("counts".to_string(), Value::Null));
+                obj.push(("error".to_string(), Value::Null));
+            }
+            rows.push(Value::Obj(obj));
+        }
+        let doc = Value::Obj(vec![
+            ("root".to_string(), Value::Str(root.to_string_lossy().into_owned())),
+            ("projects".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+
+    let managed = loaded.iter().filter(|lp| lp.entry.has_log || lp.entry.has_link).count();
+    let linked_n = loaded.iter().filter(|lp| lp.linked).count();
+    let suffix = if linked_n > 0 { format!(", {} linked", linked_n) } else { String::new() };
+    println!("rattleproject status · {} projects ({} managed{})", loaded.len(), managed, suffix);
+    for lp in &loaded {
+        if lp.entry.has_log || lp.entry.has_link {
+            let tag = if lp.linked { "[RT->]" } else { "[RT]  " };
+            if let Some(ref b) = lp.brief {
+                let c = b.get("counts");
+                let open = c.map(|v| get_i64(v, "open")).unwrap_or(0);
+                let claimed = c.map(|v| get_i64(v, "claimed")).unwrap_or(0);
+                let blocked = c.map(|v| get_i64(v, "blocked")).unwrap_or(0);
+                let review = c.map(|v| get_i64(v, "review")).unwrap_or(0);
+                let done = c.map(|v| get_i64(v, "done")).unwrap_or(0);
+                let rev_part = if review > 0 { format!(" · review {}", review) } else { String::new() };
+                println!(
+                    "  {} {}  (OK {} · open {} · claimed {} · blocked {}{} · done {})",
+                    tag, lp.entry.rel, get_i64(b, "events"), open, claimed, blocked, rev_part, done
+                );
+            } else {
+                println!("  {} {}  (ERROR: {})", tag, lp.entry.rel, lp.error.as_deref().unwrap_or("unknown"));
+            }
+        } else {
+            let note = if lp.entry.path.join("README.md").is_file() { "README only" } else { "no README" };
+            println!("  [--]   {}  ({})", lp.entry.rel, note);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct RankedTask {
+    project: String,
+    linked: bool,
+    task: String,
+    action: String,
+    priority: String,
+    status: String,
+    owner: String,
+    reviewer: String,
+    hold: String,
+    created: i64,
+    title: String,
+    needs_count: usize,
+    submission: String,
+}
+
+fn collect_tasks(loaded: &[LoadedProject]) -> Vec<RankedTask> {
+    let mut out = Vec::new();
+    for lp in loaded {
+        let Some(ref b) = lp.brief else { continue };
+        let Some(tasks) = b.get("tasks").and_then(|v| v.as_arr()) else { continue };
+        for t in tasks {
+            let needs_count = t.get("needs").and_then(|v| v.as_arr()).map(|a| a.len()).unwrap_or(0);
+            out.push(RankedTask {
+                project: lp.entry.rel.clone(),
+                linked: lp.linked,
+                task: get_str(t, "task").to_string(),
+                action: get_str(t, "action").to_string(),
+                priority: {
+                    let p = get_str(t, "priority");
+                    if p.is_empty() { "normal".to_string() } else { p.to_string() }
+                },
+                status: get_str(t, "status").to_string(),
+                owner: get_str(t, "owner").to_string(),
+                reviewer: get_str(t, "reviewer").to_string(),
+                hold: first_line(get_str(t, "hold")).to_string(),
+                created: get_i64(t, "created"),
+                title: first_line(get_str(t, "title")).to_string(),
+                needs_count,
+                submission: first_line(get_str(t, "submission")).to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn sort_ranked_tasks(tasks: &mut [RankedTask]) {
+    tasks.sort_by_key(|t| {
+        let is_rev = t.action == "review" || t.status == "review";
+        let is_res = t.action == "resume";
+        let p_rank = rules::priority_rank(t.priority == "high", t.priority == "low");
+        let a_rank = rules::action_rank(is_rev, is_res);
+        (!is_rev, p_rank, a_rank, t.project.clone(), t.created)
+    });
+}
+
+fn filter_entries(entries: Vec<ProjectEntry>, selector: Option<&str>) -> Result<Vec<ProjectEntry>, String> {
+    match selector {
+        Some(sel) => Ok(vec![config::select_project(&entries, sel)?.clone()]),
+        None => Ok(entries),
+    }
+}
+
+fn cmd_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut include_all = false;
+    let mut prio_filter: Option<String> = None;
+    let mut proj_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { as_json = true; i += 1; }
+            "--all" => { include_all = true; i += 1; }
+            "--priority" => {
+                if i + 1 >= args.len() { return Err("Missing value for --priority".to_string()); }
+                let p = &args[i + 1];
+                if !matches!(p.as_str(), "high" | "normal" | "low") {
+                    return Err("Use --priority high|normal|low.".to_string());
+                }
+                prio_filter = Some(p.clone());
+                i += 2;
+            }
+            "--project" => {
+                if i + 1 >= args.len() { return Err("Missing value for --project".to_string()); }
+                proj_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return Err(format!("Unknown option for next: {}.", other)),
+        }
+    }
+    let entries = filter_entries(config::discover_projects(root, cfg, false)?, proj_filter.as_deref())?;
+    let loaded = load_projects_parallel(&entries);
+    let mut tasks = collect_tasks(&loaded);
+    tasks.retain(|t| {
+        let eligible = include_all || !t.action.is_empty();
+        let prio_ok = match &prio_filter {
+            Some(p) => &t.priority == p,
+            None => true,
+        };
+        eligible && prio_ok
+    });
+    sort_ranked_tasks(&mut tasks);
+
+    if as_json {
+        let mut proj_rows = Vec::new();
+        for lp in &loaded {
+            let ptasks: Vec<Value> = tasks
+                .iter()
+                .filter(|t| t.project == lp.entry.rel)
+                .map(|t| {
+                    Value::Obj(vec![
+                        ("task".to_string(), Value::Str(t.task.clone())),
+                        ("action".to_string(), Value::Str(t.action.clone())),
+                        ("priority".to_string(), Value::Str(t.priority.clone())),
+                        ("status".to_string(), Value::Str(t.status.clone())),
+                        ("owner".to_string(), Value::Str(t.owner.clone())),
+                        ("title".to_string(), Value::Str(t.title.clone())),
+                    ])
+                })
+                .collect();
+            let head = lp.brief.as_ref().map(|b| get_str(b, "head"));
+            proj_rows.push(Value::Obj(vec![
+                ("path".to_string(), Value::Str(lp.entry.rel.clone())),
+                ("linked".to_string(), Value::Bool(lp.linked)),
+                ("target".to_string(), json::opt_str(lp.target_dir.as_deref().map(|p| p.to_str().unwrap_or("")))),
+                ("head".to_string(), json::opt_str(head)),
+                ("tasks".to_string(), Value::Arr(ptasks)),
+                ("error".to_string(), json::opt_str(lp.error.as_deref())),
+            ]));
+        }
+        let ranked_rows: Vec<Value> = tasks
+            .iter()
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("linked".to_string(), Value::Bool(t.linked)),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("priority".to_string(), Value::Str(t.priority.clone())),
+                    ("action".to_string(), Value::Str(t.action.clone())),
+                    ("status".to_string(), Value::Str(t.status.clone())),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("root".to_string(), Value::Str(root.to_string_lossy().into_owned())),
+            ("total".to_string(), Value::Int(tasks.len() as i64)),
+            ("ranked".to_string(), Value::Arr(ranked_rows)),
+            ("projects".to_string(), Value::Arr(proj_rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+
+    let label = if include_all { "unfinished" } else { "eligible" };
+    println!("rattleproject next · {} {} task(s) across {} project(s)", tasks.len(), label, loaded.len());
+    for lp in &loaded {
+        if let Some(ref err) = lp.error {
+            println!("  [ERR] {}: {}", lp.entry.rel, err);
+        }
+    }
+    for t in &tasks {
+        let short = if t.task.len() >= 12 { &t.task[..12] } else { &t.task };
+        let arrow = if t.linked { " ->" } else { "" };
+        let act = if t.action.is_empty() { &t.status } else { &t.action };
+        println!("  [{}] {}{} · {} [{}] {}", t.priority, t.project, arrow, short, act, t.title);
+    }
+    let active_projects = loaded
+        .iter()
+        .filter(|lp| lp.error.is_none() && tasks.iter().any(|t| t.project == lp.entry.rel))
+        .count();
+    let idle = loaded.iter().filter(|lp| lp.error.is_none()).count().saturating_sub(active_projects);
+    if idle > 0 {
+        println!("  ({} project(s) with 0 {} tasks)", idle, label);
+    }
+    Ok(())
+}
+
+fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut selector: Option<String> = None;
+    for a in args {
+        if a == "--json" {
+            as_json = true;
+        } else if a.starts_with('-') {
+            return Err(format!("Unknown option for brief: {}.", a));
+        } else if selector.is_none() {
+            selector = Some(a.clone());
+        } else {
+            return Err("Use: rattleproject brief [SELECTOR] [--json]".to_string());
+        }
+    }
+    let entries = config::discover_projects(root, cfg, false)?;
+    if let Some(ref sel) = selector {
+        let chosen = config::select_project(&entries, sel)?;
+        let (target_dir, _) = config::resolve_managed_target(chosen)?;
+        let mut rt_args = vec!["brief".to_string()];
+        if as_json {
+            rt_args.push("--json".to_string());
+        }
+        return rt::exec_rt(&rt_args, &target_dir);
+    }
+
+    let loaded = load_projects_parallel(&entries);
+    let mut all_tasks = collect_tasks(&loaded);
+    sort_ranked_tasks(&mut all_tasks);
+    let reviews: Vec<&RankedTask> = all_tasks.iter().filter(|t| t.status == "review").collect();
+    let claims: Vec<&RankedTask> = all_tasks.iter().filter(|t| t.status == "claimed").collect();
+    let blocked: Vec<&RankedTask> = all_tasks.iter().filter(|t| t.status == "blocked").collect();
+    let eligible: Vec<&RankedTask> = all_tasks.iter().filter(|t| !t.action.is_empty() && t.status != "review").collect();
+    let errs: Vec<&LoadedProject> = loaded.iter().filter(|lp| lp.error.is_some()).collect();
+
+    if as_json {
+        let proj_rows: Vec<Value> = loaded
+            .iter()
+            .map(|lp| {
+                let b = lp.brief.as_ref();
+                let latest_dec = b
+                    .and_then(|v| v.get("decisions"))
+                    .and_then(|v| v.as_arr())
+                    .and_then(|arr| arr.first())
+                    .map(|d| first_line(get_str(d, "text")).to_string());
+                Value::Obj(vec![
+                    ("path".to_string(), Value::Str(lp.entry.rel.clone())),
+                    ("linked".to_string(), Value::Bool(lp.linked)),
+                    ("events".to_string(), b.map(|v| Value::Int(get_i64(v, "events"))).unwrap_or(Value::Null)),
+                    ("head".to_string(), json::opt_str(b.map(|v| get_str(v, "head")))),
+                    ("counts".to_string(), b.and_then(|v| v.get("counts").cloned()).unwrap_or(Value::Null)),
+                    ("latestDecision".to_string(), json::opt_str(latest_dec.as_deref())),
+                    ("error".to_string(), json::opt_str(lp.error.as_deref())),
+                ])
+            })
+            .collect();
+        let top_next: Vec<Value> = eligible
+            .iter()
+            .take(10)
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("priority".to_string(), Value::Str(t.priority.clone())),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("root".to_string(), Value::Str(root.to_string_lossy().into_owned())),
+            ("projects".to_string(), Value::Int(loaded.len() as i64)),
+            ("errors".to_string(), Value::Int(errs.len() as i64)),
+            ("reviews".to_string(), Value::Int(reviews.len() as i64)),
+            ("claimed".to_string(), Value::Int(claims.len() as i64)),
+            ("blocked".to_string(), Value::Int(blocked.len() as i64)),
+            ("eligible".to_string(), Value::Int(eligible.len() as i64)),
+            ("topNext".to_string(), Value::Arr(top_next)),
+            ("workspace".to_string(), Value::Arr(proj_rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+
+    let ok_count = loaded.len() - errs.len();
+    let linked_count = loaded.iter().filter(|lp| lp.linked).count();
+    println!(
+        "rattleproject brief · {} managed ({} ok, {} err, {} linked)",
+        loaded.len(), ok_count, errs.len(), linked_count
+    );
+    println!(
+        "  Queue: {} review · {} claimed · {} blocked · {} eligible",
+        reviews.len(), claims.len(), blocked.len(), eligible.len()
+    );
+    if !errs.is_empty() {
+        println!("\nErrors");
+        for lp in &errs {
+            println!("  [ERR] {}: {}", lp.entry.rel, lp.error.as_deref().unwrap_or("unknown"));
+        }
+    }
+    if !reviews.is_empty() {
+        println!("\nPending reviews");
+        for t in &reviews {
+            let short = &t.task[..t.task.len().min(12)];
+            println!("  - {} · {} (reviewer: {}) {}", t.project, short, t.reviewer, t.title);
+        }
+    }
+    if !claims.is_empty() {
+        println!("\nActive claims");
+        for t in &claims {
+            let short = &t.task[..t.task.len().min(12)];
+            println!("  - {} · {} ({}) {}", t.project, short, t.owner, t.title);
+        }
+    }
+    if !blocked.is_empty() {
+        println!("\nBlocked / held");
+        for t in &blocked {
+            let short = &t.task[..t.task.len().min(12)];
+            let reason = if !t.hold.is_empty() {
+                t.hold.clone()
+            } else if t.needs_count > 0 {
+                format!("needs {} prerequisite(s)", t.needs_count)
+            } else {
+                "blocked".to_string()
+            };
+            println!("  - {} · {} [{}] {} — {}", t.project, short, t.priority, t.title, reason);
+        }
+    }
+    if !eligible.is_empty() {
+        println!("\nTop eligible next");
+        for t in eligible.iter().take(10) {
+            let short = &t.task[..t.task.len().min(12)];
+            println!("  - [{}] {} · {} {}", t.priority, t.project, short, t.title);
+        }
+        if eligible.len() > 10 {
+            println!("  ... and {} more (run rattleproject next)", eligible.len() - 10);
+        }
+    }
+    println!("\nLatest decisions");
+    let mut any_dec = false;
+    for lp in &loaded {
+        let Some(ref b) = lp.brief else { continue };
+        let Some(decs) = b.get("decisions").and_then(|v| v.as_arr()) else { continue };
+        if let Some(d) = decs.first() {
+            any_dec = true;
+            println!("  - {} #{}: {}", lp.entry.rel, get_i64(d, "seq"), first_line(get_str(d, "text")));
+        }
+    }
+    if !any_dec {
+        println!("  (none)");
+    }
+    Ok(())
+}
+
+fn cmd_blocked(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut proj_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { as_json = true; i += 1; }
+            "--project" => {
+                if i + 1 >= args.len() { return Err("Missing value for --project".to_string()); }
+                proj_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return Err(format!("Unknown option for blocked: {}.", other)),
+        }
+    }
+    let entries = filter_entries(config::discover_projects(root, cfg, false)?, proj_filter.as_deref())?;
+    let loaded = load_projects_parallel(&entries);
+    let mut tasks = collect_tasks(&loaded);
+    tasks.retain(|t| t.status == "blocked");
+    sort_ranked_tasks(&mut tasks);
+
+    if as_json {
+        let rows: Vec<Value> = tasks
+            .iter()
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("priority".to_string(), Value::Str(t.priority.clone())),
+                    ("hold".to_string(), Value::Str(t.hold.clone())),
+                    ("needsCount".to_string(), Value::Int(t.needs_count as i64)),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("root".to_string(), Value::Str(root.to_string_lossy().into_owned())),
+            ("total".to_string(), Value::Int(tasks.len() as i64)),
+            ("tasks".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!("rattleproject blocked · {} task(s) across {} project(s)", tasks.len(), loaded.len());
+    for t in &tasks {
+        let short = &t.task[..t.task.len().min(12)];
+        let reason = if !t.hold.is_empty() {
+            format!("hold: {}", t.hold)
+        } else if t.needs_count > 0 {
+            format!("needs {} prerequisite(s)", t.needs_count)
+        } else {
+            "blocked".to_string()
+        };
+        println!("  [{}] {} · {} {} — {}", t.priority, t.project, short, t.title, reason);
+    }
+    Ok(())
+}
+
+fn cmd_reviews(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let as_json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => return Err("Use: rattleproject reviews [--json]".to_string()),
+    };
+    let entries = config::discover_projects(root, cfg, false)?;
+    let loaded = load_projects_parallel(&entries);
+    let mut tasks = collect_tasks(&loaded);
+    tasks.retain(|t| t.status == "review");
+    sort_ranked_tasks(&mut tasks);
+
+    if as_json {
+        let rows: Vec<Value> = tasks
+            .iter()
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("owner".to_string(), Value::Str(t.owner.clone())),
+                    ("reviewer".to_string(), Value::Str(t.reviewer.clone())),
+                    ("submission".to_string(), Value::Str(t.submission.clone())),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("root".to_string(), Value::Str(root.to_string_lossy().into_owned())),
+            ("total".to_string(), Value::Int(tasks.len() as i64)),
+            ("tasks".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!("rattleproject reviews · {} pending review(s)", tasks.len());
+    for t in &tasks {
+        let short = &t.task[..t.task.len().min(12)];
+        println!("  {} · {} ({} -> {}) {}", t.project, short, t.owner, t.reviewer, t.title);
+    }
+    Ok(())
+}
+
+fn cmd_find(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut proj_filter: Option<String> = None;
+    let mut query: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { as_json = true; i += 1; }
+            "--project" => {
+                if i + 1 >= args.len() { return Err("Missing value for --project".to_string()); }
+                proj_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => return Err(format!("Unknown option for find: {}.", other)),
+            other => {
+                if query.is_some() {
+                    return Err("Use: rattleproject find QUERY [--json] [--project SELECTOR]".to_string());
+                }
+                query = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let q = query.ok_or_else(|| "Use: rattleproject find QUERY [--json] [--project SELECTOR]".to_string())?;
+    rt::check_cli()?;
+    let entries = filter_entries(config::discover_projects(root, cfg, false)?, proj_filter.as_deref())?;
+    let hits: Vec<(String, Result<Value, String>)> = thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                let qref = q.as_str();
+                s.spawn(move || {
+                    let res = config::resolve_managed_target(e)
+                        .and_then(|(tdir, _)| rt::fetch_find(&tdir, qref));
+                    (e.rel.clone(), res)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut total_events = 0usize;
+    let mut json_rows = Vec::new();
+    for (rel, res) in &hits {
+        match res {
+            Ok(val) => {
+                let evs = val.get("events").and_then(|v| v.as_arr()).unwrap_or(&[]);
+                total_events += evs.len();
+                if as_json && !evs.is_empty() {
+                    json_rows.push(Value::Obj(vec![
+                        ("project".to_string(), Value::Str(rel.clone())),
+                        ("head".to_string(), Value::Str(get_str(val, "head").to_string())),
+                        ("events".to_string(), Value::Arr(evs.to_vec())),
+                    ]));
+                }
+            }
+            Err(err) => {
+                if as_json {
+                    json_rows.push(Value::Obj(vec![
+                        ("project".to_string(), Value::Str(rel.clone())),
+                        ("error".to_string(), Value::Str(err.clone())),
+                    ]));
+                }
+            }
+        }
+    }
+
+    if as_json {
+        let doc = Value::Obj(vec![
+            ("query".to_string(), Value::Str(q)),
+            ("total".to_string(), Value::Int(total_events as i64)),
+            ("matches".to_string(), Value::Arr(json_rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!("rattleproject find \"{}\" · {} event(s) across {} project(s)", q, total_events, hits.len());
+    for (rel, res) in &hits {
+        match res {
+            Ok(val) => {
+                let evs = val.get("events").and_then(|v| v.as_arr()).unwrap_or(&[]);
+                if evs.is_empty() {
+                    continue;
+                }
+                println!("  [{}] {}", evs.len(), rel);
+                for ev in evs.iter().take(5) {
+                    println!("      #{} {} {}: {}", get_i64(ev, "seq"), get_str(ev, "op"), get_str(ev, "by"), first_line(get_str(ev, "text")));
+                }
+                if evs.len() > 5 {
+                    println!("      ... and {} more", evs.len() - 5);
+                }
+            }
+            Err(err) => println!("  [ERR] {}: {}", rel, err),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_doctor(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let as_json = match args {
+        [] => false,
+        [flag] if flag == "--json" => true,
+        _ => return Err("Use: rattleproject doctor [--json]".to_string()),
+    };
+    let mut issues: Vec<(String, String, String)> = Vec::new(); // (severity, subject, message)
+    let cli_version = match rt::check_cli() {
+        Ok(v) => Some(v),
+        Err(e) => {
+            issues.push(("error".to_string(), "rattletassk".to_string(), e));
+            None
+        }
+    };
+    let entries = config::discover_projects(root, cfg, cfg.groups.is_some())?;
+    let managed: Vec<ProjectEntry> = entries.iter().filter(|e| e.has_log || e.has_link).cloned().collect();
+    let untracked = entries.len() - managed.len();
+
+    if cli_version.is_some() {
+        let checks: Vec<(String, Result<(String, Option<String>, PathBuf, bool), String>)> = thread::scope(|s| {
+            let handles: Vec<_> = managed
+                .iter()
+                .map(|e| s.spawn(move || (e.rel.clone(), verify_one_entry(e))))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (rel, res) in checks {
+            if let Err(err) = res {
+                issues.push(("error".to_string(), rel, err));
+            }
+        }
+    }
+
+    let err_count = issues.iter().filter(|i| i.0 == "error").count();
+    if as_json {
+        let rows: Vec<Value> = issues
+            .iter()
+            .map(|(sev, subj, msg)| {
+                Value::Obj(vec![
+                    ("severity".to_string(), Value::Str(sev.clone())),
+                    ("subject".to_string(), Value::Str(subj.clone())),
+                    ("message".to_string(), Value::Str(msg.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("root".to_string(), Value::Str(root.to_string_lossy().into_owned())),
+            ("rattletassk".to_string(), json::opt_str(cli_version.as_deref())),
+            ("managed".to_string(), Value::Int(managed.len() as i64)),
+            ("untracked".to_string(), Value::Int(untracked as i64)),
+            ("errors".to_string(), Value::Int(err_count as i64)),
+            ("issues".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+    } else {
+        println!(
+            "rattleproject doctor · root {} · {} managed · {} untracked · {} error(s)",
+            root.display(), managed.len(), untracked, err_count
+        );
+        if let Some(ref v) = cli_version {
+            println!("  [OK]   {}", v);
+        }
+        for (sev, subj, msg) in &issues {
+            println!("  [{}] {}: {}", sev.to_ascii_uppercase(), subj, msg);
+        }
+        if err_count == 0 {
+            println!("  [OK]   All managed projects, links, and README references passed.");
+        }
+    }
+    if err_count > 0 {
+        return Err(format!("doctor found {} error(s).", err_count));
+    }
+    Ok(())
+}
+
+fn cmd_run(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("Use: rattleproject run PROJECT [--] <rattletassk args...>".to_string());
+    }
+    let query = &args[0];
+    let rt_args: Vec<String> = if args[1] == "--" {
+        if args.len() < 3 {
+            return Err("Use: rattleproject run PROJECT -- <rattletassk args...>".to_string());
+        }
+        args[2..].to_vec()
+    } else {
+        args[1..].to_vec()
+    };
+    let entries = config::discover_projects(root, cfg, false)?;
+    let chosen = config::select_project(&entries, query)?;
+    let (target_dir, _) = config::resolve_managed_target(chosen)?;
+    rt::exec_rt(&rt_args, &target_dir)
+}
+
+fn run_main() -> Result<(), String> {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    if raw.is_empty() {
+        return Err("Missing command or flags. See --help.".to_string());
+    }
+    let mut explicit_root: Option<String> = None;
+    let mut idx = 0;
+    while idx < raw.len() {
+        match raw[idx].as_str() {
+            "-V" | "--version" => {
+                println!("rattleproject {}", version::VERSION);
+                return Ok(());
+            }
+            "-h" | "--help" if idx == 0 => {
+                println!("{}", HELP_TEXT);
+                return Ok(());
+            }
+            "--root" => {
+                if idx + 1 >= raw.len() {
+                    return Err("Missing value for --root".to_string());
+                }
+                explicit_root = Some(raw[idx + 1].clone());
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+    if idx >= raw.len() {
+        return Err("Missing command after global options. See --help.".to_string());
+    }
+    let root = config::find_workspace_root(explicit_root.as_deref())?;
+    let cfg = config::load_config(&root)?;
+    let cmd = raw[idx].as_str();
+    let rest = &raw[idx + 1..];
+    match cmd {
+        "-h" | "--help" => { println!("{}", HELP_TEXT); Ok(()) }
+        "init" => cmd_init(&root, &cfg, rest),
+        "adopt" => cmd_adopt(&root, rest),
+        "link" => cmd_link(&root, rest),
+        "unlink" => cmd_unlink(&root, rest),
+        "verify" | "--verify" => cmd_verify(&root, &cfg, rest),
+        "status" => cmd_status(&root, &cfg, rest),
+        "next" => cmd_next(&root, &cfg, rest),
+        "brief" => cmd_brief(&root, &cfg, rest),
+        "blocked" => cmd_blocked(&root, &cfg, rest),
+        "reviews" => cmd_reviews(&root, &cfg, rest),
+        "find" => cmd_find(&root, &cfg, rest),
+        "doctor" => cmd_doctor(&root, &cfg, rest),
+        "run" => cmd_run(&root, &cfg, rest),
+        _ => cmd_init(&root, &cfg, &raw[idx..]),
+    }
+}
+
+fn main() {
+    if let Err(msg) = run_main() {
+        eprintln!("Error: {}", msg);
+        std::process::exit(1);
+    }
+}

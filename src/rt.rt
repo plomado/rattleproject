@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+// One-way boundary calling rattletassk and atomic local file publishing.
+
+use crate::json;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn open_flags_nofollow_nonblock() -> i32 {
+    let os = env::consts::OS;
+    let arch = env::consts::ARCH;
+    if os == "macos" || os == "ios" || os == "freebsd" || os == "openbsd" || os == "netbsd" {
+        0o400 | 0o4 // O_NOFOLLOW | O_NONBLOCK on Darwin/BSD
+    } else if os == "linux" && arch == "aarch64" {
+        0o100000 | 0o4000 // O_NOFOLLOW | O_NONBLOCK on Linux aarch64
+    } else {
+        0o400000 | 0o4000 // O_NOFOLLOW | O_NONBLOCK on Linux x86-64
+    }
+}
+
+pub fn rattletassk_bin() -> Result<PathBuf, String> {
+    if let Ok(explicit) = env::var("RATTLETASSK") {
+        if !explicit.is_empty() {
+            let p = PathBuf::from(&explicit);
+            if is_executable(&p) {
+                return Ok(p);
+            }
+            return Err(format!("RATTLETASSK is not an executable file: {}", explicit));
+        }
+    }
+    let path_var = env::var_os("PATH").ok_or_else(|| "PATH is not set; cannot find rattletassk.".to_string())?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join("rattletassk");
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err("rattletassk CLI not found on PATH.".to_string())
+}
+
+fn is_executable(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(m) => m.file_type().is_file() && (m.permissions().mode() & 0o111 != 0),
+        Err(_) => false,
+    }
+}
+
+pub fn rt(args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let bin = rattletassk_bin()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd.output()
+        .map_err(|e| format!("Failed to run rattletassk: {}", e))?;
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "rattletassk returned non-UTF-8 stdout.".to_string())?;
+    let stderr = String::from_utf8(output.stderr)
+        .map_err(|_| "rattletassk returned non-UTF-8 stderr.".to_string())?;
+    if !output.status.success() {
+        let detail = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+        let sub = args.first().copied().unwrap_or("");
+        let code = output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+        return Err(format!("rattletassk {} failed (exit {}): {}", sub, code, detail));
+    }
+    Ok(stdout)
+}
+
+pub fn check_cli() -> Result<String, String> {
+    let out = rt(&["--version"], None)?;
+    let trimmed = out.trim();
+    if !trimmed.starts_with("rattletassk ") {
+        return Err(format!("Unexpected rattletassk --version output: {}", trimmed));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn exec_rt(args: &[String], target_dir: &Path) -> Result<(), String> {
+    let bin = rattletassk_bin()?;
+    env::set_current_dir(target_dir)
+        .map_err(|e| format!("Cannot enter {}: {}", target_dir.display(), e))?;
+    let err = Command::new(&bin).args(args).exec();
+    Err(format!("Failed to exec {}: {}", bin.display(), err))
+}
+
+pub fn fetch_verify(target_dir: &Path) -> Result<(u64, String, String), String> {
+    let out = rt(&["verify"], Some(target_dir))?;
+    let trimmed = out.trim();
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "OK" {
+        return Err(format!("Unexpected rattletassk verify output: {}", trimmed));
+    }
+    let seq = parts[1].parse::<u64>()
+        .map_err(|_| format!("Invalid sequence number in verify output: {}", trimmed))?;
+    Ok((seq, parts[2].to_string(), trimmed.to_string()))
+}
+
+pub fn fetch_brief(target_dir: &Path) -> Result<json::Value, String> {
+    let out = rt(&["brief", "--json"], Some(target_dir))?;
+    json::parse(&out).map_err(|e| format!("Invalid JSON from rattletassk brief --json: {}", e))
+}
+
+pub fn fetch_json(args: &[&str], target_dir: &Path) -> Result<json::Value, String> {
+    let out = rt(args, Some(target_dir))?;
+    let label = args.join(" ");
+    json::parse(&out).map_err(|e| format!("Invalid JSON from rattletassk {}: {}", label, e))
+}
+
+pub fn fetch_find(target_dir: &Path, query: &str) -> Result<json::Value, String> {
+    fetch_json(&["find", query, "--json"], target_dir)
+}
+
+pub fn open_dir_nofollow(path: &Path) -> Result<File, String> {
+    let flags = open_flags_nofollow_nonblock();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| format!("Cannot open directory {}: {}", path.display(), e))
+}
+
+pub fn publish_file_atomic(dir: &Path, filename: &str, text: &str) -> Result<(), String> {
+    let pid = std::process::id();
+    let mut temp_path: Option<PathBuf> = None;
+    for _ in 0..32 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".rattleproject-{}-{}.tmp", pid, seq));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                let write_res = f
+                    .write_all(text.as_bytes())
+                    .and_then(|_| f.sync_all());
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("Failed writing temp file {}: {}", candidate.display(), e));
+                }
+                temp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create temp file in {}: {}", dir.display(), e)),
+        }
+    }
+    let tmp = temp_path.ok_or_else(|| "Could not allocate unique temp file.".to_string())?;
+    let dest = dir.join(filename);
+    let link_res = fs::hard_link(&tmp, &dest);
+    let _ = fs::remove_file(&tmp);
+    link_res.map_err(|e| format!("Refusing to overwrite {} ({})", dest.display(), e))?;
+    let df = open_dir_nofollow(dir)?;
+    df.sync_all().map_err(|e| format!("Failed syncing directory {}: {}", dir.display(), e))?;
+    Ok(())
+}

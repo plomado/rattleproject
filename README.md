@@ -1,30 +1,33 @@
 # rattleproject
 
-A zero-dependency Python 3.9+ multi-project workspace CLI layered cleanly on top of [rattletassk](https://github.com/plomado/rattletassk).
+A zero-dependency **Rattle** multi-project workspace CLI layered cleanly one-way on top of [rattletassk](https://github.com/plomado/rattletassk).
 
 ```
-rattleproject   (workspace layer: folders, templates, links, status/next/verify --all, run)
+rattleproject   (workspace layer in Rattle: folders, links, parallel brief/next/find/verify/doctor, run)
       │
       ▼  calls (one-way)
 rattletassk     (core engine: single project.jsonl, flock, hash chain, formal proofs)
 ```
 
-`rattleproject` never edits `project.jsonl` directly and keeps `rattletassk`'s standalone, zero-Python core untouched.
+`rattleproject` never edits `project.jsonl` directly and keeps `rattletassk`'s standalone core untouched. It compiles cleanly with `rustc --edition 2024` and ships proved pure contracts in [src/rules.rt](src/rules.rt).
 
-## Installation
+## Build
 
-Requires Python 3.9+ and [rattletassk](https://github.com/plomado/rattletassk) on `PATH`.
+Requires [rattletassk](https://github.com/plomado/rattletassk) on `PATH` and either `rattle-run` (Linux x86-64-v3 proved build) or `rustc` 1.89+ (common subset build, works on macOS and Linux):
 
 ```sh
 git clone https://github.com/plomado/rattleproject.git
 cd rattleproject
-# Invoke ./rattleproject directly, or symlink/copy it onto your PATH:
-ln -s "$(pwd)/rattleproject" ~/.local/bin/rattleproject
+bash build.sh rust     # builds bin/rattleproject-rust
+# or, on Linux x86-64-v3 with Rattle installed:
+bash build.sh rattle   # builds proved bin/rattleproject
 ```
+
+Symlink or copy the binary onto your `PATH` as `rattleproject`.
 
 ## Quick start (zero config)
 
-Run inside any directory tree with `rattletassk` on `PATH`:
+Run from any workspace root (or any nested subdirectory — `rattleproject` walks upward to find `.rattleproject.json` automatically):
 
 ```sh
 rattleproject init my-project --title 'My project' \
@@ -33,10 +36,14 @@ rattleproject init my-project --title 'My project' \
   --done 'All findings are logged with evidence.'
 
 rattleproject adopt existing-folder --purpose '...' --next '...' --done '...'
-rattleproject link external-pointer /path/to/repo-with-project-jsonl
-rattleproject status
+rattleproject link external-pointer /path/to/repo-with-project-jsonl --relative
+rattleproject brief
 rattleproject next
+rattleproject status
+rattleproject blocked
+rattleproject find "keyword"
 rattleproject verify --all
+rattleproject doctor
 rattleproject run my-project -- brief
 ```
 
@@ -59,7 +66,7 @@ Place `.rattleproject.json` in a workspace root to enable grouped/dated folders 
 
 ## Linked external projects (`.rattleproject-link.json`)
 
-Use `rattleproject link PATH TARGET_DIR` to manage an external repository's authoritative `project.jsonl` from a workspace without duplicating the log:
+Use `rattleproject link PATH TARGET_DIR [--relative]` to manage an external repository's authoritative `project.jsonl` from a workspace without duplicating the log:
 
 ```json
 {
@@ -68,23 +75,41 @@ Use `rattleproject link PATH TARGET_DIR` to manage an external repository's auth
 }
 ```
 
-`status`, `next`, `verify [--all]`, and `run` operate on the linked target directory transparently.
+`status`, `next`, `brief`, `blocked`, `reviews`, `find`, `verify [--all]`, `doctor`, and `run` operate on the linked target directory transparently. `rattleproject unlink PATH` removes only the pointer file.
 
 ## Commands
 
+Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
+
 | Command | Purpose |
 | --- | --- |
-| `init [PATH] [flags]` | Create a new project folder with verified `project.jsonl` and `README.md` (rolls back partial directory on failure) |
+| `init [PATH] [flags]` | Create a new project folder with verified `project.jsonl` and `README.md` (rolls back on failure; cross-group `flock`) |
 | `adopt PATH [flags]` | Initialize `project.jsonl` in an existing folder without modifying `README.md` |
-| `link PATH TARGET_DIR [--preview]` | Link a folder to an external `project.jsonl` directory (no duplication) |
-| `verify [PATH \| --all]` | Verify one project or every discovered local and linked project |
-| `status [--json]` | Read-only overview of all projects and task counts |
-| `next [--json]` | Read-only aggregation of eligible next tasks across all managed projects |
-| `run PROJECT -- <args...>` | `chdir` + `os.execvp` straight into `rattletassk` for a project (zero I/O wrapping) |
+| `link PATH TARGET_DIR [--preview] [--relative]` | Link a folder to an external `project.jsonl` directory (no duplication) |
+| `unlink PATH` | Remove `.rattleproject-link.json` without touching the target repo |
+| `verify [SELECTOR \| --all]` | Verify one project or every discovered local and linked project (parallel) |
+| `status [--json] [--managed] [--group GROUP]` | Read-only overview of all projects and task counts (parallel) |
+| `next [--json] [--priority high\|normal\|low] [--project SELECTOR] [--all]` | Priority-ranked aggregation of eligible tasks across all managed projects |
+| `brief [SELECTOR] [--json]` | Workspace-wide AI briefing (health, reviews, claims, holds, top eligible, latest decisions) or single-project `rattletassk brief` |
+| `blocked [--json] [--project SELECTOR]` | All held or dependency-blocked tasks across projects |
+| `reviews [--json]` | All pending reviews across projects |
+| `find QUERY [--json] [--project SELECTOR]` | Search event text across all managed projects (parallel) |
+| `doctor [--json]` | Check `rattletassk` CLI, config, links, README task IDs, and log integrity |
+| `run PROJECT [--] <args...>` | `chdir` + `exec` straight into `rattletassk` for a project (zero I/O wrapping) |
+
+## Source layout
+
+- `src/rules.rt` — `#![dialect(Rattle)]` proved `#[total]` contracts (link/adopt guards, leap-year calendar validation, priority/action ranking)
+- `src/json.rt` — Zero-dependency strict JSON parser & pretty serializer
+- `src/config.rt` — Config, link resolution, parent-dir discovery, safe paths, selectors
+- `src/render.rt` — Fence-aware README template rendering & task-ID validation
+- `src/rt.rt` — One-way `rattletassk` boundary, `exec` passthrough, atomic file publishing
+- `src/main.rt` — CLI dispatch and parallel read-only fan-out via `std::thread::scope`
 
 ## Tests
 
 ```sh
+bash build.sh rust
 python3 -I -B tests/test_rattleproject.py -v
 ```
 

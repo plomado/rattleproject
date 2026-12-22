@@ -1,0 +1,86 @@
+#![dialect(Rattle)]
+// Pure executable contracts shared across workspace validation and ranking.
+
+#[total]
+pub fn may_link(has_log: bool, has_link: bool) -> bool
+    ensures { result ≡ true ↔ (has_log ≡ false × has_link ≡ false) }
+{
+    if has_log { false } else { !has_link }
+}
+
+#[total]
+pub fn may_adopt(dir_exists: bool, has_log: bool, has_link: bool) -> bool
+    ensures { result ≡ true ↔ (dir_exists ≡ true × has_log ≡ false × has_link ≡ false) }
+{
+    if dir_exists {
+        if has_log { false } else { !has_link }
+    } else {
+        false
+    }
+}
+
+#[total]
+pub fn is_leap_year(year: u32) -> bool
+    ensures { result ≡ true ↔ ((year % 400 ≡ 0) ⊎ ((year % 4 ≡ 0) × (year % 100 ≠ 0))) }
+{
+    if year % 400 == 0 {
+        true
+    } else if year % 100 == 0 {
+        false
+    } else {
+        year % 4 == 0
+    }
+}
+
+#[total]
+pub fn days_in_month(year: u32, month: u8) -> u8
+    ensures { month < 1 → result ≡ 0 }
+    ensures { month > 12 → result ≡ 0 }
+    ensures { result ≤ 31 }
+{
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        31
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+#[total]
+pub fn valid_date_parts(year: u32, month: u8, day: u8) -> bool
+    ensures { year ≡ 0 → result ≡ false }
+    ensures { month < 1 → result ≡ false }
+    ensures { month > 12 → result ≡ false }
+    ensures { day < 1 → result ≡ false }
+{
+    if year == 0 {
+        false
+    } else if month < 1 || month > 12 {
+        false
+    } else if day < 1 {
+        false
+    } else {
+        day <= days_in_month(year, month)
+    }
+}
+
+#[total]
+pub fn priority_rank(is_high: bool, is_low: bool) -> u8
+    ensures { is_high ≡ true → result ≡ 0 }
+    ensures { (is_high ≡ false × is_low ≡ true) → result ≡ 2 }
+    ensures { (is_high ≡ false × is_low ≡ false) → result ≡ 1 }
+{
+    if is_high { 0 } else if is_low { 2 } else { 1 }
+}
+
+#[total]
+pub fn action_rank(is_review: bool, is_resume: bool) -> u8
+    ensures { is_review ≡ true → result ≡ 0 }
+    ensures { (is_review ≡ false × is_resume ≡ true) → result ≡ 1 }
+    ensures { (is_review ≡ false × is_resume ≡ false) → result ≡ 2 }
+{
+    if is_review { 0 } else if is_resume { 1 } else { 2 }
+}

@@ -1,21 +1,17 @@
-"""Isolated regression and integration tests for rattleproject.
+"""Isolated regression and integration tests for the native Rattle rattleproject CLI.
 
 Run with: python3 -I -B tests/test_rattleproject.py -v
 """
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
-BIN = REPO / "rattleproject"
+DEFAULT_BIN = REPO / "bin" / "rattleproject-rust"
 GROUPS = (
     "work-alpha",
     "work-beta",
@@ -51,19 +47,27 @@ GROUPED_TEMPLATE = """# {Project title}
 """
 
 
-def load_mod():
-    loader = importlib.machinery.SourceFileLoader("rattleproject", str(BIN))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+def rp_bin():
+    env_bin = os.environ.get("RATTLEPROJECT")
+    candidate = Path(env_bin) if env_bin else DEFAULT_BIN
+    if not candidate.is_file():
+        raise unittest.SkipTest(f"rattleproject binary not found at {candidate}; run bash build.sh rust")
+    return candidate
 
 
 def rt_env():
-    rt_bin = shutil.which("rattletassk") or str(Path.home() / ".local/bin/rattletassk")
-    if not Path(rt_bin).exists():
+    rt_cli = shutil.which("rattletassk") or str(Path.home() / ".local/bin/rattletassk")
+    if not Path(rt_cli).exists():
         raise unittest.SkipTest("rattletassk CLI not found")
-    return dict(PATH=f"{Path(rt_bin).parent}:/opt/homebrew/bin:/usr/bin:/bin", HOME=str(Path.home()))
+    return dict(PATH=f"{Path(rt_cli).parent}:/opt/homebrew/bin:/usr/bin:/bin", HOME=str(Path.home()))
+
+
+def run_rt(cwd, env, *args):
+    res = subprocess.run(
+        [str(Path(env["PATH"].split(":")[0]) / "rattletassk"), *args],
+        cwd=cwd, env=env, capture_output=True, text=True, check=True, timeout=20,
+    )
+    return res.stdout.strip()
 
 
 class ZeroConfigTests(unittest.TestCase):
@@ -72,26 +76,52 @@ class ZeroConfigTests(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.root = Path(td.name).resolve()
         self.env = rt_env()
-        self.rt_bin = Path(self.env["PATH"].split(":")[0]) / "rattletassk"
+        self.bin = rp_bin()
 
     def rp(self, *args, input_text=None, cwd=None):
         return subprocess.run(
-            [sys.executable, "-B", str(BIN), *args],
+            [str(self.bin), *args],
             cwd=cwd or self.root, env=self.env, input=input_text,
             capture_output=True, text=True, timeout=20,
         )
 
-    def test_help_and_bad_paths(self):
+    def test_version_help_and_bad_inputs(self):
+        ver = self.rp("--version")
+        self.assertEqual(ver.returncode, 0)
+        self.assertTrue(ver.stdout.strip().startswith("rattleproject "))
+
         hp = self.rp("--help")
         self.assertEqual(hp.returncode, 0)
-        self.assertIn("rattleproject", hp.stdout)
+        for cmd in ("init", "adopt", "link", "unlink", "verify", "status", "next", "brief", "blocked", "reviews", "find", "doctor", "run"):
+            self.assertIn(cmd, hp.stdout)
+
         for bad in ("../escape", "/abs/path", "a/../../b", ""):
-            res = self.rp("init", bad, "--title", "Bad", "--purpose", "Test",
+            res = self.rp("init", bad, "--title", "Bad", "--purpose", "Test bad path.",
                           "--next", "Check bad path.", "--done", "Rejected cleanly.")
             self.assertNotEqual(res.returncode, 0, bad)
             self.assertIn("Error:", res.stderr)
 
-    def test_init_rollback_verify_status_next_and_run(self):
+        for bad_date in ("2026-02-29", "2100-02-29", "2026-04-31", "0000-01-01"):
+            res = self.rp("init", "bad-date", "--date", bad_date, "--title", "Bad",
+                          "--purpose", "Test calendar validation.", "--next", "Reject bad date.",
+                          "--done", "Bad date refused.")
+            self.assertNotEqual(res.returncode, 0, bad_date)
+            self.assertIn("calendar date", res.stderr)
+
+        # Valid leap day succeeds
+        ok = self.rp("init", "leap", "--date", "2028-02-29", "--title", "Leap",
+                     "--purpose", "Test leap year.", "--next", "Verify leap date.",
+                     "--done", "Leap project verifies with OK 3.")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("2028-02-29", (self.root / "leap/README.md").read_text(encoding="utf-8"))
+
+        # Duplicate flag rejected
+        dup = self.rp("init", "dup", "--title", "A", "--title", "B",
+                      "--purpose", "Test dup.", "--next", "Check dup.", "--done", "Rejected.")
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertIn("Duplicate --title", dup.stderr)
+
+    def test_init_rollback_verify_status_next_brief_find_doctor_and_run(self):
         # Rollback on terse --done
         bad = self.rp("init", "alpha", "--title", "Alpha", "--purpose", "Test rollback.",
                       "--next", "Try terse done.", "--done", "Done.")
@@ -99,33 +129,95 @@ class ZeroConfigTests(unittest.TestCase):
         self.assertIn("needs_detail", bad.stderr)
         self.assertFalse((self.root / "alpha").exists())
 
-        # Valid init
-        ok = self.rp("init", "apps/alpha", "--title", "Alpha", "--purpose", "Track Alpha work.",
-                     "--next", "Verify Alpha builds.", "--done", "Alpha verifies with OK 3.")
-        self.assertEqual(ok.returncode, 0, ok.stderr)
+        # Create two projects, raise priority on beta, test cross-project ranking
+        ok_a = self.rp("init", "apps/alpha", "--title", "Alpha", "--purpose", "Track Alpha work.",
+                       "--next", "Verify Alpha builds.", "--done", "Alpha verifies with OK 3.")
+        self.assertEqual(ok_a.returncode, 0, ok_a.stderr)
         alpha = self.root / "apps/alpha"
         self.assertEqual(sorted(p.name for p in alpha.iterdir()), ["README.md", "project.jsonl"])
 
-        # Verify single & --all
-        self.assertEqual(self.rp("verify", "apps/alpha").returncode, 0)
+        ok_b = self.rp("init", "ops/beta", "--title", "Beta", "--purpose", "Track Beta deploy.",
+                       "--next", "Ship urgent Beta patch.", "--done", "Beta patch deployed and verified.")
+        self.assertEqual(ok_b.returncode, 0, ok_b.stderr)
+        beta = self.root / "ops/beta"
+
+        # Raise beta task priority to high, record a decision, and add a blocked task
+        b_tasks = json.loads(run_rt(beta, self.env, "list", "--json"))["tasks"]
+        b_tid = b_tasks[0]["task"]
+        worker = run_rt(beta, self.env, "worker", "tester")
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "p1", "priority", b_tid, "high")
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "d1",
+               "decision", "Keep deployments automated.", "Manual steps introduce drift.")
+        head = run_rt(beta, self.env, "verify").split()[2]
+        c2 = json.loads(run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "c2",
+                               "create", "Rotate staging certs", "New certs verified over TLS."))
+        held_tid = c2["task"]
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "b1",
+               "block", held_tid, "Waiting on DNS window.")
+
+        # Verify single (fuzzy selector) & --all
+        self.assertEqual(self.rp("verify", "alpha").returncode, 0)
         self.assertEqual(self.rp("--verify", "--all").returncode, 0)
 
-        # Status & Next (text + JSON)
-        st = self.rp("status", "--json")
-        self.assertEqual(st.returncode, 0, st.stderr)
-        sdata = json.loads(st.stdout)
-        self.assertEqual(len(sdata["projects"]), 1)
-        self.assertTrue(sdata["projects"][0]["verified"])
-        self.assertFalse(sdata["projects"][0]["linked"])
+        # Status JSON
+        st = json.loads(self.rp("status", "--json").stdout)
+        self.assertEqual(len(st["projects"]), 2)
+        self.assertTrue(all(p["verified"] and not p["linked"] for p in st["projects"]))
 
-        nt = self.rp("next", "--json")
-        self.assertEqual(nt.returncode, 0, nt.stderr)
-        self.assertEqual(json.loads(nt.stdout)["total"], 1)
+        # Global next ranks high-priority beta task BEFORE normal alpha task
+        nt = json.loads(self.rp("next", "--json").stdout)
+        self.assertEqual(nt["total"], 2)
+        self.assertEqual(nt["ranked"][0]["project"], "ops/beta")
+        self.assertEqual(nt["ranked"][0]["priority"], "high")
+        self.assertEqual(nt["ranked"][1]["project"], "apps/alpha")
 
-        # run exec passthrough
-        rn = self.rp("run", "alpha", "--", "verify")
-        self.assertEqual(rn.returncode, 0, rn.stderr)
-        self.assertTrue(rn.stdout.startswith("OK 3 "), rn.stdout)
+        # --priority and --project and --all filters
+        hi = json.loads(self.rp("next", "--json", "--priority", "high").stdout)
+        self.assertEqual(hi["total"], 1)
+        all_t = json.loads(self.rp("next", "--json", "--all").stdout)
+        self.assertEqual(all_t["total"], 3)
+
+        # Workspace brief (text + JSON)
+        br = self.rp("brief")
+        self.assertEqual(br.returncode, 0, br.stderr)
+        self.assertIn("Queue: 0 review · 0 claimed · 1 blocked · 2 eligible", br.stdout)
+        self.assertIn("Waiting on DNS window.", br.stdout)
+        self.assertIn("Keep deployments automated.", br.stdout)
+        br_j = json.loads(self.rp("brief", "--json").stdout)
+        self.assertEqual(br_j["blocked"], 1)
+        self.assertEqual(br_j["eligible"], 2)
+
+        # Single-project brief passthrough
+        b_one = json.loads(self.rp("brief", "beta", "--json").stdout)
+        self.assertEqual(b_one["project"], "Beta")
+
+        # Blocked & reviews
+        blk = json.loads(self.rp("blocked", "--json").stdout)
+        self.assertEqual(blk["total"], 1)
+        self.assertEqual(blk["tasks"][0]["hold"], "Waiting on DNS window.")
+        rev = json.loads(self.rp("reviews", "--json").stdout)
+        self.assertEqual(rev["total"], 0)
+
+        # Cross-project find
+        fd = json.loads(self.rp("find", "automated", "--json").stdout)
+        self.assertEqual(fd["total"], 1)
+        self.assertEqual(fd["matches"][0]["project"], "ops/beta")
+
+        # Doctor passes cleanly
+        dr = self.rp("doctor")
+        self.assertEqual(dr.returncode, 0, dr.stderr)
+        self.assertIn("0 error(s)", dr.stdout)
+
+        # run passthrough with and without --
+        rn1 = self.rp("run", "alpha", "--", "verify")
+        self.assertEqual(rn1.returncode, 0, rn1.stderr)
+        self.assertTrue(rn1.stdout.startswith("OK 3 "))
+        rn2 = self.rp("run", "alpha", "verify")
+        self.assertEqual(rn2.returncode, 0, rn2.stderr)
+        self.assertTrue(rn2.stdout.startswith("OK 3 "))
 
         # Ambiguous selector rejected
         self.rp("init", "other/alpha", "--title", "Alpha2", "--purpose", "Second alpha.",
@@ -165,14 +257,12 @@ class ZeroConfigTests(unittest.TestCase):
         self.assertNotEqual(dup.returncode, 0)
         self.assertIn("already exists", dup.stderr)
 
-    def test_link_external_project_read_only_and_corrupt_catch(self):
+    def test_link_relative_unlink_and_doctor_catches_corruption(self):
         with tempfile.TemporaryDirectory() as ext_td:
             ext = Path(ext_td).resolve() / "ext-repo"
             ext.mkdir()
-            subprocess.run([str(self.rt_bin), "init", "External"], cwd=ext, env=self.env,
-                           capture_output=True, text=True, check=True)
-            subprocess.run([str(self.rt_bin), "create", "Ship external feature"], cwd=ext, env=self.env,
-                           capture_output=True, text=True, check=True)
+            run_rt(ext, self.env, "init", "External")
+            run_rt(ext, self.env, "create", "Ship external feature")
             orig_bytes = (ext / "project.jsonl").read_bytes()
 
             ptr = self.root / "ext-pointer"
@@ -183,32 +273,42 @@ class ZeroConfigTests(unittest.TestCase):
             self.assertEqual(pv.returncode, 0, pv.stderr)
             self.assertFalse((ptr / ".rattleproject-link.json").exists())
 
-            lk = self.rp("link", "ext-pointer", str(ext))
+            lk = self.rp("link", "ext-pointer", str(ext), "--relative")
             self.assertEqual(lk.returncode, 0, lk.stderr)
-            self.assertTrue((ptr / ".rattleproject-link.json").is_file())
+            link_data = json.loads((ptr / ".rattleproject-link.json").read_text(encoding="utf-8"))
+            self.assertFalse(Path(link_data["target"]).is_absolute())
             self.assertFalse((ptr / "project.jsonl").exists())
 
-            # verify, status, next, run all operate through the link without modifying target
+            # Read-only operations through the link leave target untouched
             self.assertEqual(self.rp("verify", "ext-pointer").returncode, 0)
             self.assertEqual(self.rp("verify", "--all").returncode, 0)
             st = json.loads(self.rp("status", "--json").stdout)
             row = next(r for r in st["projects"] if r["path"] == "ext-pointer")
             self.assertTrue(row["linked"] and row["verified"] and row["events"] == 2)
-            nt = json.loads(self.rp("next", "--json").stdout)
-            self.assertEqual(nt["total"], 1)
+            self.assertEqual(json.loads(self.rp("next", "--json").stdout)["total"], 1)
             rn = self.rp("run", "ext-pointer", "--", "verify")
             self.assertEqual(rn.returncode, 0, rn.stderr)
             self.assertTrue(rn.stdout.startswith("OK 2 "))
             self.assertEqual((ext / "project.jsonl").read_bytes(), orig_bytes)
 
-            # Ambiguous directory containing both project.jsonl and link fails
+            # Ambiguous directory containing both project.jsonl and link fails verify & doctor
             (ptr / "project.jsonl").write_text("bad\n", encoding="utf-8")
             self.assertNotEqual(self.rp("verify", "ext-pointer").returncode, 0)
+            self.assertNotEqual(self.rp("doctor").returncode, 0)
             (ptr / "project.jsonl").unlink()
 
-            # Corrupt target caught by verify --all
+            # Corrupt target caught by verify --all & doctor
             (ext / "project.jsonl").write_text("corrupt\n", encoding="utf-8")
             self.assertNotEqual(self.rp("verify", "--all").returncode, 0)
+            dr = self.rp("doctor", "--json")
+            self.assertNotEqual(dr.returncode, 0)
+            self.assertEqual(json.loads(dr.stdout)["errors"], 1)
+
+            # Unlink cleanly removes pointer without deleting target
+            ul = self.rp("unlink", "ext-pointer")
+            self.assertEqual(ul.returncode, 0, ul.stderr)
+            self.assertFalse((ptr / ".rattleproject-link.json").exists())
+            self.assertTrue((ext / "project.jsonl").is_file())
 
 
 class GroupedConfigTests(unittest.TestCase):
@@ -217,6 +317,7 @@ class GroupedConfigTests(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.root = Path(td.name).resolve()
         self.env = rt_env()
+        self.bin = rp_bin()
         for g in GROUPS:
             (self.root / g).mkdir()
         (self.root / ".rattleproject.json").write_text(json.dumps({
@@ -227,14 +328,14 @@ class GroupedConfigTests(unittest.TestCase):
         }), encoding="utf-8")
         (self.root / "README-template.md").write_text(GROUPED_TEMPLATE, encoding="utf-8")
 
-    def rp(self, *args, input_text=None):
+    def rp(self, *args, input_text=None, cwd=None):
         return subprocess.run(
-            [sys.executable, "-B", str(BIN), *args],
-            cwd=self.root, env=self.env, input=input_text,
+            [str(self.bin), *args],
+            cwd=cwd or self.root, env=self.env, input=input_text,
             capture_output=True, text=True, timeout=20,
         )
 
-    def test_grouped_init_wizard_and_status(self):
+    def test_grouped_init_wizard_parent_discovery_and_root_override(self):
         lines = [
             "2", "wiz-proj", "2026-12-22", "Wizard Project",
             "Verify grouped mode.", "", "", "Check grouped output.",
@@ -247,9 +348,18 @@ class GroupedConfigTests(unittest.TestCase):
 
         yes = self.rp("--interactive", input_text="\n".join(lines + ["y"]) + "\n")
         self.assertEqual(yes.returncode, 0, yes.stderr)
-        self.assertEqual(
-            self.rp("verify", "work-beta/2026-12-22-wiz-proj").returncode, 0
-        )
+        nested = self.root / "work-beta/2026-12-22-wiz-proj"
+        self.assertEqual(self.rp("verify", "work-beta/2026-12-22-wiz-proj").returncode, 0)
+
+        # Running from inside a nested project directory auto-discovers workspace root
+        st_nested = self.rp("status", "--managed", cwd=nested)
+        self.assertEqual(st_nested.returncode, 0, st_nested.stderr)
+        self.assertIn("work-beta/2026-12-22-wiz-proj", st_nested.stdout)
+
+        # --root overrides cwd from anywhere
+        st_root = self.rp("--root", str(self.root), "status", "--managed", cwd="/tmp")
+        self.assertEqual(st_root.returncode, 0, st_root.stderr)
+        self.assertIn("work-beta/2026-12-22-wiz-proj", st_root.stdout)
 
         # README-only dated folder shows up in grouped status
         plain = self.root / "work-gamma/2026-12-22-plain"
@@ -259,43 +369,32 @@ class GroupedConfigTests(unittest.TestCase):
         self.assertEqual(st.returncode, 0, st.stderr)
         self.assertIn("2 projects (1 managed)", st.stdout)
 
-    def test_cross_group_flock_race(self):
-        worker = """
-import importlib.machinery, importlib.util, os, sys
-loader = importlib.machinery.SourceFileLoader('rp', sys.argv[1])
-spec = importlib.util.spec_from_loader(loader.name, loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-mod.check_cli = lambda: 'rattletassk 0.5.0'
-mod.init_log = lambda values: 'a' * 32
-orig_mkdir = os.mkdir
-def pause(leaf, *args, **kwargs):
-    print('ready', flush=True)
-    assert sys.stdin.readline().strip() == 'go'
-    return orig_mkdir(leaf, *args, **kwargs)
-if sys.argv[3] == 'pause':
-    os.mkdir = pause
-try:
-    mod.main(['init', '--group', sys.argv[2], '--name', 'race', '--date', '2026-12-22',
-              '--title', 'Race', '--purpose', 'Lock check', '--next', 'Run', '--done', 'Winner exists'])
-except ValueError as exc:
-    sys.exit(str(exc))
-"""
-        opts = dict(cwd=self.root, env=dict(PATH="", HOME=str(self.root), TMPDIR=str(self.root)),
-                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        cmd = [sys.executable, "-I", "-S", "-B", "-c", worker, str(BIN)]
-        with subprocess.Popen(cmd + ["work-gamma", "pause"], stdin=subprocess.PIPE, **opts) as p:
-            try:
-                self.assertEqual(p.stdout.readline().strip(), "ready")
-                loser = subprocess.run(cmd + ["work-beta", "run"], timeout=10, **opts)
-                self.assertNotEqual(loser.returncode, 0)
-                self.assertIn("Another rattleproject init", loser.stderr)
-            finally:
-                _, errors = p.communicate("go\n", timeout=10)
-        self.assertEqual(p.returncode, 0, errors)
-        retry = subprocess.run(cmd + ["work-beta", "run"], timeout=10, **opts)
-        self.assertNotEqual(retry.returncode, 0)
-        self.assertIn("already exists", retry.stderr)
+    def test_concurrent_cross_group_init_race(self):
+        # Launch two real native rattleproject processes racing on the same dated slug in two groups.
+        p1 = subprocess.Popen(
+            [
+                str(self.bin), "init", "--group", "work-beta", "--name", "race",
+                "--date", "2026-12-22", "--title", "Race B", "--purpose", "Lock test B.",
+                "--next", "Verify winner B.", "--done", "Exactly one group wins the slug.",
+            ],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p2 = subprocess.Popen(
+            [
+                str(self.bin), "init", "--group", "work-gamma", "--name", "race",
+                "--date", "2026-12-22", "--title", "Race G", "--purpose", "Lock test G.",
+                "--next", "Verify winner G.", "--done", "Exactly one group wins the slug.",
+            ],
+            cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        o1, e1 = p1.communicate(timeout=20)
+        o2, e2 = p2.communicate(timeout=20)
+        codes = sorted([p1.returncode, p2.returncode])
+        self.assertEqual(codes[0], 0, f"Both failed: {e1} | {e2}")
+        self.assertNotEqual(codes[1], 0, f"Both succeeded: {o1} | {o2}")
+        winners = [g for g in ("work-beta", "work-gamma") if (self.root / g / "2026-12-22-race").exists()]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(self.rp("verify", "--all").returncode, 0)
 
 
 if __name__ == "__main__":

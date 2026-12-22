@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+// README template rendering and Rattletassk log reference validation.
+
+use std::fs;
+use std::path::Path;
+
+pub const DEFAULT_TEMPLATE: &str = "# {Project title}
+
+**{Status} · Updated YYYY-MM-DD**
+
+**Purpose** — {What outcome does this project serve, and for whom?}
+
+[Open the current result](#current-result) · [Next actions](#next-actions) · [Project map](#project-map)
+
+## Current result
+
+{Give the latest finding or version.}
+
+## Next actions
+
+1. {First concrete step and how to check its outcome.}
+
+{Rattletassk log link and first task ID, or link the existing tracker.}
+
+## Project map
+
+| Where | What to find |
+| --- | --- |
+| [Decisions and evidence](#decisions-and-evidence) | Reasons, sources and open questions |
+
+## Decisions and evidence
+
+- **YYYY-MM-DD** — {Decision or observation.}
+
+## Completion criteria
+
+- [ ] {Observable outcome that fulfills the purpose.}
+
+## Handoff
+
+{Where to resume, what to preserve and what to verify before continuing.}
+";
+
+#[derive(Clone, Debug, Default)]
+pub struct InitValues {
+    pub title: String,
+    pub purpose: String,
+    pub status: String,
+    pub result: String,
+    pub next: String,
+    pub done: String,
+    pub date: String,
+    pub handoff: String,
+}
+
+pub fn log_line(task_id: Option<&str>) -> String {
+    match task_id {
+        Some(id) => format!("**[Rattletassk log](project.jsonl)** · First task `{}`", id),
+        None => "**[Rattletassk log](project.jsonl)** · First task ID pending creation".to_string(),
+    }
+}
+
+pub fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn fence_prefix(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.strip_prefix("   ")
+        .or_else(|| line.strip_prefix("  "))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let mut count = 1usize;
+    for ch in chars {
+        if ch == first {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    if count >= 3 { Some((first, count)) } else { None }
+}
+
+pub fn outside_fences<'a>(text: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        if let Some((fch, flen)) = fence {
+            let trimmed = line.trim();
+            if trimmed.len() >= flen && trimmed.chars().all(|c| c == fch) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_prefix(line) {
+            fence = Some(open);
+        } else {
+            out.push(line);
+        }
+    }
+    out
+}
+
+pub fn render_readme(
+    template_text: &str,
+    values: &InitValues,
+    task_id: Option<&str>,
+) -> Result<String, String> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for raw_line in template_text.lines() {
+        if let Some((fch, flen)) = fence {
+            let trimmed = raw_line.trim();
+            if trimmed.len() >= flen && trimmed.chars().all(|c| c == fch) {
+                fence = None;
+            }
+            out.push(raw_line.to_string());
+            continue;
+        }
+        if let Some(open) = fence_prefix(raw_line) {
+            fence = Some(open);
+            out.push(raw_line.to_string());
+            continue;
+        }
+        let line = if raw_line == "# {Project title}" {
+            format!("# {}", values.title)
+        } else if raw_line.starts_with("**{Status}") {
+            format!("**{} · Updated {}**", values.status, values.date)
+        } else if raw_line.starts_with("**Purpose**") {
+            format!("**Purpose** — {}", values.purpose)
+        } else if raw_line.starts_with("{Give the latest") {
+            values.result.clone()
+        } else if raw_line.starts_with("1. {First concrete") {
+            format!("1. {}", values.next)
+        } else if raw_line.starts_with("2. {Next decision")
+            || raw_line.starts_with("| {Link to an existing")
+            || raw_line.starts_with("- [ ] {Check or evidence")
+            || raw_line.starts_with("<!--")
+        {
+            continue;
+        } else if raw_line.starts_with("{Rattletassk log") {
+            log_line(task_id)
+        } else if raw_line.starts_with("- **YYYY-MM-DD**") {
+            "No decisions or evidence recorded yet.".to_string()
+        } else if raw_line.starts_with("- [ ] {Observable") {
+            format!("- [ ] {}", values.done)
+        } else if raw_line == "## Handoff" {
+            if values.handoff.is_empty() {
+                break;
+            }
+            raw_line.to_string()
+        } else if raw_line.starts_with("{Where to resume") {
+            values.handoff.clone()
+        } else if raw_line.contains('{') {
+            return Err("Unknown README template prompt. Check the template before creating a project.".to_string());
+        } else {
+            raw_line.to_string()
+        };
+        out.push(line);
+    }
+    let rendered = format!("{}\n", out.join("\n"));
+    let expected_title = format!("# {}\n", values.title);
+    if !rendered.starts_with(&expected_title) || !rendered.contains("## Completion criteria") {
+        return Err("Incomplete README template.".to_string());
+    }
+    Ok(rendered)
+}
+
+pub fn readme_heading(path: &Path) -> String {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return String::new(),
+    };
+    if !meta.file_type().is_file() {
+        return String::new();
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return String::new(),
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# ") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && !crate::config::has_control_chars(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn extract_readme_task_id(readme_path: &Path) -> Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(readme_path) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(readme_path)
+        .map_err(|e| format!("Cannot read {}: {}", readme_path.display(), e))?;
+    let mut rows = Vec::new();
+    for line in outside_fences(&text) {
+        if line.starts_with("**[Rattletassk log](") {
+            rows.push(line);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    crate::config::check_regular_file(readme_path, "project README")?;
+    if rows.len() != 1 {
+        return Err(format!(
+            "Expected one matching Rattletassk log line in README.md, found {}.",
+            rows.len()
+        ));
+    }
+    let prefix = "**[Rattletassk log](project.jsonl)** · First task `";
+    let row = rows[0];
+    let rest = row.strip_prefix(prefix)
+        .ok_or_else(|| "Malformed Rattletassk log line in README.md.".to_string())?;
+    let id = rest.strip_suffix('`')
+        .ok_or_else(|| "Malformed Rattletassk log line in README.md.".to_string())?;
+    if !is_hex32(id) {
+        return Err("Malformed Rattletassk log line in README.md.".to_string());
+    }
+    Ok(Some(id.to_string()))
+}

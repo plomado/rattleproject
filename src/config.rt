@@ -1,0 +1,468 @@
+#![dialect(Rust)]
+// Workspace config, link resolution, discovery, and path safety checks.
+
+use crate::json;
+use crate::rules;
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+pub const CONFIG_FILE: &str = ".rattleproject.json";
+pub const LINK_FILE: &str = ".rattleproject-link.json";
+pub const LOG_NAME: &str = "project.jsonl";
+
+pub fn default_ignore() -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    for name in [
+        ".git", ".obsidian", "node_modules", ".venv", "__pycache__",
+        "backup", "examples", "tests", "bin", "target",
+    ] {
+        set.insert(name.to_string());
+    }
+    set
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub groups: Option<Vec<String>>,
+    pub dated_folders: bool,
+    pub readme_template: Option<String>,
+    pub ignore: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectEntry {
+    pub rel: String,
+    pub path: PathBuf,
+    pub group: Option<String>,
+    pub has_log: bool,
+    pub has_link: bool,
+}
+
+pub fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+}
+
+pub fn valid_name(s: &str) -> bool {
+    if s.is_empty() || s.len() > 80 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_dash = false;
+    for &b in bytes {
+        let is_lower_or_digit = b.is_ascii_lowercase() || b.is_ascii_digit();
+        if is_lower_or_digit {
+            prev_dash = false;
+        } else if b == b'-' && !prev_dash {
+            prev_dash = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn valid_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(|c| c.is_ascii_digit())
+        || !b[5..7].iter().all(|c| c.is_ascii_digit())
+        || !b[8..10].iter().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let year: u32 = match s[0..4].parse() { Ok(v) => v, Err(_) => return false };
+    let month: u8 = match s[5..7].parse() { Ok(v) => v, Err(_) => return false };
+    let day: u8 = match s[8..10].parse() { Ok(v) => v, Err(_) => return false };
+    rules::valid_date_parts(year, month, day)
+}
+
+pub fn has_dated_prefix(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 11
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'-'
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
+pub fn check_clean_relpath(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || has_control_chars(raw) {
+        return Err("Expected a nonblank relative path without control characters.".to_string());
+    }
+    if raw.starts_with('/') || raw.contains('\\') {
+        return Err(format!("Expected a relative POSIX path, got: {}", raw));
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("Invalid relative path: {}", raw));
+    }
+    let mut parts = Vec::new();
+    for p in trimmed.split('/') {
+        if p.is_empty() || p == "." || p == ".." {
+            return Err(format!("Invalid relative path: {}", raw));
+        }
+        parts.push(p);
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn path_lexists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+pub fn check_regular_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Cannot inspect {} at {}: {}", label, path.display(), e))?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() == 0 {
+        return Err(format!(
+            "Expected a regular single-link non-empty {} at {}.",
+            label,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn find_workspace_root(explicit_root: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(raw) = explicit_root {
+        if raw.trim().is_empty() || has_control_chars(raw) {
+            return Err("Invalid --root directory path.".to_string());
+        }
+        let p = PathBuf::from(raw);
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("Cannot access --root {}: {}", raw, e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!("Expected a non-symlink directory for --root: {}", raw));
+        }
+        return fs::canonicalize(&p)
+            .map_err(|e| format!("Cannot resolve --root {}: {}", raw, e));
+    }
+    let cwd = env::current_dir().map_err(|e| format!("Cannot read current directory: {}", e))?;
+    let mut cur = cwd.as_path();
+    loop {
+        let candidate = cur.join(CONFIG_FILE);
+        if path_lexists(&candidate) {
+            return Ok(cur.to_path_buf());
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    Ok(cwd)
+}
+
+pub fn load_config(root: &Path) -> Result<Config, String> {
+    let cfg_path = root.join(CONFIG_FILE);
+    let mut cfg = Config {
+        groups: None,
+        dated_folders: false,
+        readme_template: None,
+        ignore: default_ignore(),
+    };
+    if !path_lexists(&cfg_path) {
+        return Ok(cfg);
+    }
+    check_regular_file(&cfg_path, "workspace config .rattleproject.json")?;
+    let text = fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("Cannot read {}: {}", cfg_path.display(), e))?;
+    let raw = json::parse(&text)
+        .map_err(|e| format!("Invalid JSON in {}: {}", CONFIG_FILE, e))?;
+    if raw.as_obj().is_none() {
+        return Err(format!("Unsupported {} format (expected JSON object).", CONFIG_FILE));
+    }
+    if let Some(v) = raw.get("version") {
+        if v.as_i64() != Some(1) {
+            return Err(format!("Unsupported {} version (expected 1).", CONFIG_FILE));
+        }
+    }
+    if let Some(gval) = raw.get("groups") {
+        if !matches!(gval, json::Value::Null) {
+            let arr = gval.as_arr()
+                .ok_or_else(|| format!("{} 'groups' must be a list of folder names.", CONFIG_FILE))?;
+            if arr.is_empty() {
+                return Err(format!("{} 'groups' must be nonempty.", CONFIG_FILE));
+            }
+            let mut seen = BTreeSet::new();
+            let mut clean = Vec::new();
+            for item in arr {
+                let s = item.as_str()
+                    .ok_or_else(|| format!("{} 'groups' entries must be strings.", CONFIG_FILE))?;
+                let c = check_clean_relpath(s)?;
+                if !seen.insert(c.clone()) {
+                    return Err(format!("Duplicate group '{}' in {}.", c, CONFIG_FILE));
+                }
+                clean.push(c);
+            }
+            cfg.groups = Some(clean);
+        }
+    }
+    if let Some(df) = raw.get("datedFolders") {
+        let b = df.as_bool()
+            .ok_or_else(|| format!("{} 'datedFolders' must be boolean.", CONFIG_FILE))?;
+        cfg.dated_folders = b;
+    }
+    if let Some(tpl) = raw.get("readmeTemplate") {
+        if !matches!(tpl, json::Value::Null) {
+            let s = tpl.as_str()
+                .ok_or_else(|| format!("{} 'readmeTemplate' must be a string.", CONFIG_FILE))?;
+            cfg.readme_template = Some(check_clean_relpath(s)?);
+        }
+    }
+    if let Some(ign) = raw.get("ignore") {
+        if !matches!(ign, json::Value::Null) {
+            let arr = ign.as_arr()
+                .ok_or_else(|| format!("{} 'ignore' must be a list of directory names.", CONFIG_FILE))?;
+            let mut set = BTreeSet::new();
+            for item in arr {
+                let s = item.as_str()
+                    .ok_or_else(|| format!("{} 'ignore' entries must be strings.", CONFIG_FILE))?;
+                if s.is_empty() || s.contains('/') || s.contains('\\') || has_control_chars(s) {
+                    return Err(format!("Invalid ignore entry '{}' in {}.", s, CONFIG_FILE));
+                }
+                set.insert(s.to_string());
+            }
+            cfg.ignore = set;
+        }
+    }
+    Ok(cfg)
+}
+
+pub fn read_link(project_dir: &Path) -> Result<PathBuf, String> {
+    let link_path = project_dir.join(LINK_FILE);
+    check_regular_file(&link_path, "link file .rattleproject-link.json")?;
+    let text = fs::read_to_string(&link_path)
+        .map_err(|e| format!("Cannot read {}: {}", link_path.display(), e))?;
+    let data = json::parse(&text)
+        .map_err(|e| format!("Malformed {} in {}: {}", LINK_FILE, project_dir.display(), e))?;
+    if data.get("version").and_then(|v| v.as_i64()) != Some(1) {
+        return Err(format!("Malformed {} in {}: expected version 1.", LINK_FILE, project_dir.display()));
+    }
+    let raw_target = data.get("target")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("Malformed {} in {}: missing target string.", LINK_FILE, project_dir.display()))?;
+    if raw_target.trim().is_empty() || has_control_chars(raw_target) {
+        return Err(format!("Malformed {} in {}: invalid target.", LINK_FILE, project_dir.display()));
+    }
+    let target_path = if Path::new(raw_target).is_absolute() {
+        PathBuf::from(raw_target)
+    } else {
+        project_dir.join(raw_target)
+    };
+    let meta = fs::symlink_metadata(&target_path)
+        .map_err(|_| format!("Link target directory does not exist: {}", target_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("Link target directory does not exist or is a symlink: {}", target_path.display()));
+    }
+    let resolved = fs::canonicalize(&target_path)
+        .map_err(|e| format!("Cannot resolve link target {}: {}", target_path.display(), e))?;
+    let log_path = resolved.join(LOG_NAME);
+    if !path_lexists(&log_path) {
+        return Err(format!("Linked target missing {}: {}", LOG_NAME, resolved.display()));
+    }
+    check_regular_file(&log_path, "linked Rattletassk log")?;
+    Ok(resolved)
+}
+
+fn walk_zero_config(
+    root: &Path,
+    dir: &Path,
+    ignore: &BTreeSet<String>,
+    out: &mut Vec<ProjectEntry>,
+) -> Result<(), String> {
+    let has_log = path_lexists(&dir.join(LOG_NAME));
+    let has_link = path_lexists(&dir.join(LINK_FILE));
+    if has_log || has_link {
+        let rel = if dir == root {
+            ".".to_string()
+        } else {
+            dir.strip_prefix(root)
+                .map_err(|_| "Internal path error during discovery.".to_string())?
+                .to_string_lossy()
+                .into_owned()
+        };
+        out.push(ProjectEntry {
+            rel,
+            path: dir.to_path_buf(),
+            group: None,
+            has_log,
+            has_link,
+        });
+        return Ok(());
+    }
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => return Err(format!("Cannot list directory {}: {}", dir.display(), e)),
+    };
+    let mut subdirs = Vec::new();
+    for item in read_dir {
+        let ent = item.map_err(|e| format!("Cannot read entry in {}: {}", dir.display(), e))?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if ignore.contains(&name) {
+            continue;
+        }
+        let path = ent.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        subdirs.push((name, path));
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, path) in subdirs {
+        walk_zero_config(root, &path, ignore, out)?;
+    }
+    Ok(())
+}
+
+pub fn discover_projects(
+    root: &Path,
+    cfg: &Config,
+    include_untracked: bool,
+) -> Result<Vec<ProjectEntry>, String> {
+    let mut entries = Vec::new();
+    if let Some(groups) = &cfg.groups {
+        for group in groups {
+            let gpath = root.join(group);
+            let meta = match fs::symlink_metadata(&gpath) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            let mut items = Vec::new();
+            let rd = fs::read_dir(&gpath)
+                .map_err(|e| format!("Cannot list group {}: {}", gpath.display(), e))?;
+            for item in rd {
+                let ent = item.map_err(|e| format!("Cannot read entry in {}: {}", gpath.display(), e))?;
+                let name = ent.file_name().to_string_lossy().into_owned();
+                let path = ent.path();
+                let imeta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if imeta.file_type().is_symlink() || !imeta.file_type().is_dir() {
+                    continue;
+                }
+                if cfg.dated_folders && !has_dated_prefix(&name) {
+                    continue;
+                }
+                items.push((name, path));
+            }
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, path) in items {
+                let has_log = path_lexists(&path.join(LOG_NAME));
+                let has_link = path_lexists(&path.join(LINK_FILE));
+                if !has_log && !has_link && !include_untracked {
+                    continue;
+                }
+                entries.push(ProjectEntry {
+                    rel: format!("{}/{}", group, name),
+                    path,
+                    group: Some(group.clone()),
+                    has_log,
+                    has_link,
+                });
+            }
+        }
+        return Ok(entries);
+    }
+    walk_zero_config(root, root, &cfg.ignore, &mut entries)?;
+    entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(entries)
+}
+
+pub fn resolve_managed_target(entry: &ProjectEntry) -> Result<(PathBuf, bool), String> {
+    if entry.has_log && entry.has_link {
+        return Err(format!("Ambiguous project contains both {} and {}.", LOG_NAME, LINK_FILE));
+    }
+    if entry.has_link {
+        return Ok((read_link(&entry.path)?, true));
+    }
+    if entry.has_log {
+        check_regular_file(&entry.path.join(LOG_NAME), "Rattletassk log")?;
+        return Ok((entry.path.clone(), false));
+    }
+    Err(format!("No {} or {} found.", LOG_NAME, LINK_FILE))
+}
+
+pub fn select_project<'a>(entries: &'a [ProjectEntry], query: &str) -> Result<&'a ProjectEntry, String> {
+    let clean = query.trim_end_matches('/');
+    if clean.trim().is_empty() || has_control_chars(clean) {
+        return Err("Invalid project selector.".to_string());
+    }
+    for e in entries {
+        if e.rel == clean {
+            return Ok(e);
+        }
+    }
+    let mut name_matches = Vec::new();
+    for e in entries {
+        if let Some(name) = Path::new(&e.rel).file_name() {
+            if name.to_string_lossy() == clean {
+                name_matches.push(e);
+            }
+        }
+    }
+    let matches: Vec<&ProjectEntry> = if !name_matches.is_empty() {
+        name_matches
+    } else {
+        entries.iter().filter(|e| e.rel.contains(clean)).collect()
+    };
+    if matches.is_empty() {
+        return Err(format!("No managed Rattletassk project matched '{}'.", query));
+    }
+    if matches.len() > 1 {
+        let names: Vec<&str> = matches.iter().map(|m| m.rel.as_str()).collect();
+        return Err(format!("Ambiguous project selector '{}': matched {}.", query, names.join(", ")));
+    }
+    Ok(matches[0])
+}
+
+pub fn relative_path_between(base: &Path, target: &Path) -> Result<String, String> {
+    let base_parts: Vec<Component> = base.components().collect();
+    let target_parts: Vec<Component> = target.components().collect();
+    let mut common = 0;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && base_parts[common] == target_parts[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return Err("Cannot compute relative path across different filesystem roots.".to_string());
+    }
+    let mut out = PathBuf::new();
+    for _ in common..base_parts.len() {
+        out.push("..");
+    }
+    for comp in &target_parts[common..] {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        return Ok(".".to_string());
+    }
+    Ok(out.to_string_lossy().into_owned())
+}
+
+pub fn can_create_link(entry_has_log: bool, entry_has_link: bool) -> bool {
+    rules::may_link(entry_has_log, entry_has_link)
+}
+
+pub fn can_adopt_dir(dir_exists: bool, has_log: bool, has_link: bool) -> bool {
+    rules::may_adopt(dir_exists, has_log, has_link)
+}
