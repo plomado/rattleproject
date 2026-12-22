@@ -17,7 +17,7 @@ pub fn default_ignore() -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     for name in [
         ".git", ".obsidian", "node_modules", ".venv", "__pycache__",
-        "backup", "examples", "tests", "bin", "target",
+        "backup", "examples", "tests", "bin", "target", "standards",
     ] {
         set.insert(name.to_string());
     }
@@ -29,6 +29,7 @@ pub struct Config {
     pub groups: Option<Vec<String>>,
     pub dated_folders: bool,
     pub readme_template: Option<String>,
+    pub standards_dir: String,
     pub ignore: BTreeSet<String>,
 }
 
@@ -168,6 +169,7 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
         groups: None,
         dated_folders: false,
         readme_template: None,
+        standards_dir: "standards".to_string(),
         ignore: default_ignore(),
     };
     if !path_lexists(&cfg_path) {
@@ -217,6 +219,13 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
             let s = tpl.as_str()
                 .ok_or_else(|| format!("{} 'readmeTemplate' must be a string.", CONFIG_FILE))?;
             cfg.readme_template = Some(check_clean_relpath(s)?);
+        }
+    }
+    if let Some(sd) = raw.get("standardsDir") {
+        if !matches!(sd, json::Value::Null) {
+            let s = sd.as_str()
+                .ok_or_else(|| format!("{} 'standardsDir' must be a string.", CONFIG_FILE))?;
+            cfg.standards_dir = check_clean_relpath(s)?;
         }
     }
     if let Some(ign) = raw.get("ignore") {

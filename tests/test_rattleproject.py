@@ -1157,5 +1157,147 @@ class GoalEngineTests(unittest.TestCase):
         self.assertIn("Fallback invariant", fb_j["constraints"][0]["text"])
 
 
+class StandardsTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+        self.env = rt_env()
+        self.bin = rp_bin()
+
+    def rp(self, *args, cwd=None):
+        return subprocess.run(
+            [str(self.bin), *args],
+            cwd=cwd or self.root, env=self.env,
+            capture_output=True, text=True, timeout=20,
+        )
+
+    def test_standards_lifecycle_search_update_check_and_integrations(self):
+        # Create a managed project so we can test brief/doctor/goal converge integration
+        self.assertEqual(
+            self.rp("init", "app", "--title", "App",
+                    "--purpose", "Verify standards integration.",
+                    "--next", "Audit app against standards.",
+                    "--done", "App audited cleanly.").returncode, 0
+        )
+        # Initialize standards dir (idempotent)
+        r_init = self.rp("standards", "init")
+        self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        self.assertTrue((self.root / "standards/README.md").is_file())
+        self.assertEqual(self.rp("standards", "init").returncode, 0)
+
+        # --require fails when 0 active standards exist
+        self.assertNotEqual(self.rp("standards", "check", "--require").returncode, 0)
+
+        # Add critical global standard, high scoped standard, then supersede first
+        a1 = self.rp(
+            "standards", "add", "STD-001", "Legacy rule",
+            "--rule", "Keep old workflow.",
+            "--enforce", "Check docs.",
+            "--why", "Initial baseline.",
+            "--severity", "critical", "--scope", "all", "--tags", "workflow,legacy",
+        )
+        self.assertEqual(a1.returncode, 0, a1.stderr)
+        # Duplicate ID rejected
+        self.assertNotEqual(
+            self.rp("standards", "add", "STD-001", "Dup", "--rule", "Dup.").returncode, 0
+        )
+
+        a2 = self.rp(
+            "standards", "add", "STD-002", "Evidence-gated completion",
+            "--rule", "Never trust checkboxes; require fresh-context verification.",
+            "--enforce", "Run rattleproject goal verify --strict.",
+            "--why", "Prevent AI theater.",
+            "--severity", "critical", "--scope", "all", "--tags", "workflow,verification",
+            "--supersedes", "STD-001",
+        )
+        self.assertEqual(a2.returncode, 0, a2.stderr)
+        self.assertIn("marked STD-001 superseded", a2.stdout)
+
+        a3 = self.rp(
+            "standards", "add", "STD-003", "App-only rule",
+            "--rule", "App responses stay JSON.",
+            "--severity", "high", "--scope", "app", "--tags", "api,json",
+        )
+        self.assertEqual(a3.returncode, 0, a3.stderr)
+
+        a4 = self.rp(
+            "standards", "add", "STD-004", "Other project rule",
+            "--rule", "Only applies to other-proj.",
+            "--severity", "normal", "--scope", "other-proj", "--tags", "other",
+        )
+        self.assertEqual(a4.returncode, 0, a4.stderr)
+
+        # list hides superseded by default; --all shows all; filters work
+        ls_j = json.loads(self.rp("standards", "list", "--json").stdout)
+        self.assertEqual([s["id"] for s in ls_j["standards"]], ["STD-002", "STD-003", "STD-004"])
+        ls_all = json.loads(self.rp("standards", "list", "--all", "--json").stdout)
+        self.assertEqual(ls_all["count"], 4)
+        ls_crit = json.loads(self.rp("standards", "list", "--severity", "critical", "--json").stdout)
+        self.assertEqual([s["id"] for s in ls_crit["standards"]], ["STD-002"])
+        ls_tag = json.loads(self.rp("standards", "list", "--tag", "api", "--json").stdout)
+        self.assertEqual([s["id"] for s in ls_tag["standards"]], ["STD-003"])
+
+        # show (case-insensitive)
+        sh_j = json.loads(self.rp("standards", "show", "std-002", "--json").stdout)
+        self.assertEqual(sh_j["id"], "STD-002")
+        self.assertIn("checkboxes", sh_j["rule"])
+
+        # search returns exact line matches across active standards only
+        sr_j = json.loads(self.rp("standards", "search", "checkboxes", "--json").stdout)
+        self.assertEqual(sr_j["total"], 1)
+        self.assertEqual(sr_j["hits"][0]["id"], "STD-002")
+        self.assertTrue(sr_j["hits"][0]["matches"])
+        self.assertEqual(json.loads(self.rp("standards", "search", "old workflow", "--json").stdout)["total"], 0)
+        self.assertEqual(json.loads(self.rp("standards", "search", "old workflow", "--all", "--json").stdout)["total"], 1)
+
+        # update preserves untouched sections and appends history
+        up = self.rp(
+            "standards", "update", "STD-003",
+            "--rule", "App responses stay compact JSON.",
+            "--note", "Tightened to compact JSON.",
+        )
+        self.assertEqual(up.returncode, 0, up.stderr)
+        sh3 = json.loads(self.rp("standards", "show", "STD-003", "--json").stdout)
+        self.assertEqual(sh3["rule"], "App responses stay compact JSON.")
+        self.assertEqual(sh3["tags"], ["api", "json"])
+        self.assertTrue(any("Tightened to compact JSON." in h for h in sh3["history"]))
+
+        # standards check --require passes (scoped to app -> STD-002 + STD-003, NOT STD-004)
+        ck_app = json.loads(self.rp("standards", "check", "app", "--require", "--json").stdout)
+        self.assertTrue(ck_app["ok"])
+        self.assertEqual([s["id"] for s in ck_app["standards"]], ["STD-002", "STD-003"])
+
+        # Integrations: brief, doctor, and goal converge
+        br_txt = self.rp("brief").stdout
+        self.assertIn("Standards: 3 active (1 critical, 0 err)", br_txt)
+        br_j = json.loads(self.rp("brief", "--json").stdout)
+        self.assertEqual(br_j["standards"]["active"], 3)
+        self.assertEqual(br_j["standards"]["critical"], 1)
+
+        dr_txt = self.rp("doctor").stdout
+        self.assertIn("Standards: 3 active (1 critical)", dr_txt)
+        self.assertEqual(self.rp("doctor").returncode, 0)
+
+        cv_txt = self.rp("goal", "converge", "app").stdout
+        self.assertIn("Workspace standards (2 active)", cv_txt)
+        self.assertIn("[CRITICAL] STD-002", cv_txt)
+        self.assertNotIn("STD-004", cv_txt)
+        cv_j = json.loads(self.rp("goal", "converge", "app", "--json").stdout)
+        self.assertEqual([s["id"] for s in cv_j["workspaceStandards"]], ["STD-002", "STD-003"])
+
+        # Malformed / duplicate / dangling standard caught by standards check & doctor
+        (self.root / "standards/bad.md").write_text("not frontmatter\n", encoding="utf-8")
+        (self.root / "standards/dangling.md").write_text(
+            "---\nid: STD-999\ntitle: Dangling\nstatus: superseded\nseverity: normal\nscope: all\nsuperseded_by: STD-NOPE\n---\n\n## Rule\nx\n",
+            encoding="utf-8",
+        )
+        ck_bad = self.rp("standards", "check", "--json")
+        self.assertNotEqual(ck_bad.returncode, 0)
+        self.assertFalse(json.loads(ck_bad.stdout)["ok"])
+        self.assertGreaterEqual(len(json.loads(ck_bad.stdout)["errors"]), 2)
+        self.assertNotEqual(self.rp("doctor").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

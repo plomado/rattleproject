@@ -1,0 +1,977 @@
+#![dialect(Rust)]
+// Consultable, searchable, enforceable, updatable workspace standards under <root>/<standardsDir>/.
+
+use crate::config::{self, Config};
+use crate::json::{self, Value};
+use crate::rt;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+const STANDARDS_README: &str = "# Workspace Standards
+
+Consultable, searchable, enforceable, and updatable standards for every project in this `rattleproject` workspace.
+
+## Commands
+
+```sh
+rattleproject standards list [--all] [--severity S] [--scope S] [--tag T] [--json]
+rattleproject standards show ID [--json]
+rattleproject standards search QUERY [--all] [--json]
+rattleproject standards add ID TITLE --rule TEXT [--enforce TEXT] [--why TEXT] \\
+  [--severity critical|high|normal] [--scope S] [--tags t1,t2] [--supersedes OLD_ID]
+rattleproject standards update ID [--title T] [--rule TEXT] [--enforce TEXT] [--why TEXT] \\
+  [--severity S] [--scope S] [--tags T] [--status active|deprecated|superseded] \\
+  [--superseded-by OTHER] [--note CHANGE]
+rattleproject standards check [SELECTOR] [--require] [--json]
+```
+
+## File format
+
+Each standard is a Markdown file with a simple `---` frontmatter block and `## Rule`, `## Enforce`, `## Rationale`, and `## History` sections:
+
+```markdown
+---
+id: STD-001
+title: Short imperative title
+status: active
+severity: critical
+scope: all
+tags: workflow, goals
+updated: YYYY-MM-DD
+---
+
+## Rule
+
+Clear normative rule.
+
+## Enforce
+
+How humans, tools, or independent verifiers check compliance.
+
+## Rationale
+
+Why this standard exists.
+
+## History
+
+- YYYY-MM-DD: Created.
+```
+
+Active standards are surfaced automatically in `rattleproject brief`, validated by `rattleproject doctor`, and injected into `rattleproject goal converge` (`workspaceStandards`).
+";
+
+#[derive(Clone, Debug)]
+pub struct Standard {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub severity: String,
+    pub scope: String,
+    pub tags: Vec<String>,
+    pub updated: String,
+    pub superseded_by: String,
+    pub file: String,
+    pub rule: String,
+    pub enforce: String,
+    pub rationale: String,
+    pub history: Vec<String>,
+    pub body: String,
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "critical" => 0,
+        "high" => 1,
+        _ => 2,
+    }
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn norm_id(s: &str) -> String {
+    s.trim().to_ascii_uppercase()
+}
+
+fn slugify(id: &str, title: &str) -> String {
+    let mut parts = String::new();
+    let mut push_dash = false;
+    for b in format!("{}-{}", id, title).to_ascii_lowercase().bytes() {
+        if b.is_ascii_alphanumeric() {
+            if push_dash && !parts.is_empty() {
+                parts.push('-');
+            }
+            parts.push(b as char);
+            push_dash = false;
+        } else if !parts.is_empty() {
+            push_dash = true;
+        }
+        if parts.len() >= 72 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        "standard".to_string()
+    } else {
+        parts
+    }
+}
+
+fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_string())
+        .collect()
+}
+
+fn split_sections(body: &str) -> (String, String, String, Vec<String>) {
+    let mut current = "";
+    let mut rule_lines: Vec<&str> = Vec::new();
+    let mut enforce_lines: Vec<&str> = Vec::new();
+    let mut why_lines: Vec<&str> = Vec::new();
+    let mut history_lines: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.eq_ignore_ascii_case("## Rule") {
+            current = "rule";
+            continue;
+        } else if t.eq_ignore_ascii_case("## Enforce") {
+            current = "enforce";
+            continue;
+        } else if t.eq_ignore_ascii_case("## Rationale") {
+            current = "why";
+            continue;
+        } else if t.eq_ignore_ascii_case("## History") {
+            current = "history";
+            continue;
+        } else if t.starts_with("## ") {
+            current = "";
+            continue;
+        }
+        match current {
+            "rule" => rule_lines.push(line),
+            "enforce" => enforce_lines.push(line),
+            "why" => why_lines.push(line),
+            "history" => {
+                if let Some(item) = t.strip_prefix("- ") {
+                    history_lines.push(item.to_string());
+                } else if !t.is_empty() {
+                    history_lines.push(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        rule_lines.join("\n").trim().to_string(),
+        enforce_lines.join("\n").trim().to_string(),
+        why_lines.join("\n").trim().to_string(),
+        history_lines,
+    )
+}
+
+fn render_standard(std_doc: &Standard) -> String {
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("id: {}\n", std_doc.id));
+    out.push_str(&format!("title: {}\n", std_doc.title));
+    out.push_str(&format!("status: {}\n", std_doc.status));
+    out.push_str(&format!("severity: {}\n", std_doc.severity));
+    out.push_str(&format!("scope: {}\n", std_doc.scope));
+    out.push_str(&format!("tags: {}\n", std_doc.tags.join(", ")));
+    out.push_str(&format!("updated: {}\n", std_doc.updated));
+    if !std_doc.superseded_by.is_empty() {
+        out.push_str(&format!("superseded_by: {}\n", std_doc.superseded_by));
+    }
+    out.push_str("---\n\n");
+    out.push_str("## Rule\n\n");
+    out.push_str(if std_doc.rule.is_empty() { "(unspecified)" } else { &std_doc.rule });
+    out.push_str("\n\n## Enforce\n\n");
+    out.push_str(if std_doc.enforce.is_empty() { "(manual review during convergence audit)" } else { &std_doc.enforce });
+    out.push_str("\n\n## Rationale\n\n");
+    out.push_str(if std_doc.rationale.is_empty() { "(unspecified)" } else { &std_doc.rationale });
+    out.push_str("\n\n## History\n\n");
+    if std_doc.history.is_empty() {
+        out.push_str(&format!("- {}: Created.\n", std_doc.updated));
+    } else {
+        for item in &std_doc.history {
+            out.push_str(&format!("- {}\n", item));
+        }
+    }
+    out
+}
+
+fn parse_standard_file(rel_file: &str, raw: &str) -> Result<Standard, String> {
+    let mut lines = raw.lines();
+    if lines.next().map(|l| l.trim()) != Some("---") {
+        return Err(format!("{}: missing opening '---' frontmatter fence.", rel_file));
+    }
+    let mut meta: BTreeMap<String, String> = BTreeMap::new();
+    let mut closed = false;
+    let mut consumed_lines = 1usize;
+    for line in lines {
+        consumed_lines += 1;
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(format!("{}: invalid frontmatter line '{}'.", rel_file, trimmed));
+        };
+        meta.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    }
+    if !closed {
+        return Err(format!("{}: missing closing '---' frontmatter fence.", rel_file));
+    }
+    let body = raw
+        .lines()
+        .skip(consumed_lines)
+        .collect::<Vec<&str>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    let id = norm_id(meta.get("id").map(String::as_str).unwrap_or(""));
+    if !valid_id(&id) {
+        return Err(format!("{}: missing or invalid 'id' field.", rel_file));
+    }
+    let title = meta.get("title").cloned().unwrap_or_default();
+    if title.trim().is_empty() || config::has_control_chars(&title) {
+        return Err(format!("{}: missing or invalid 'title' field.", rel_file));
+    }
+    let status = meta
+        .get("status")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "active".to_string());
+    if !matches!(status.as_str(), "active" | "superseded" | "deprecated") {
+        return Err(format!("{}: invalid status '{}' (use active|superseded|deprecated).", rel_file, status));
+    }
+    let severity = meta
+        .get("severity")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "normal".to_string());
+    if !matches!(severity.as_str(), "critical" | "high" | "normal") {
+        return Err(format!("{}: invalid severity '{}' (use critical|high|normal).", rel_file, severity));
+    }
+    let scope = meta
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| "all".to_string());
+    if scope.trim().is_empty() || config::has_control_chars(&scope) {
+        return Err(format!("{}: invalid 'scope' field.", rel_file));
+    }
+    let tags = meta
+        .get("tags")
+        .map(|s| parse_csv(s))
+        .unwrap_or_default();
+    let updated = meta.get("updated").cloned().unwrap_or_default();
+    if !updated.is_empty() && !config::valid_date(&updated) {
+        return Err(format!("{}: invalid updated date '{}' (expected YYYY-MM-DD).", rel_file, updated));
+    }
+    let superseded_by = meta
+        .get("superseded_by")
+        .map(|s| norm_id(s))
+        .unwrap_or_default();
+    if status == "superseded" && superseded_by.is_empty() {
+        return Err(format!("{}: status 'superseded' requires 'superseded_by'.", rel_file));
+    }
+    let (rule, enforce, rationale, history) = split_sections(&body);
+    if status == "active" && rule.is_empty() {
+        return Err(format!("{}: active standard missing '## Rule' section.", rel_file));
+    }
+    Ok(Standard {
+        id,
+        title,
+        status,
+        severity,
+        scope,
+        tags,
+        updated,
+        superseded_by,
+        file: rel_file.to_string(),
+        rule,
+        enforce,
+        rationale,
+        history,
+        body,
+    })
+}
+
+pub fn load_all(root: &Path, cfg: &Config) -> Result<(Vec<Standard>, Vec<String>), String> {
+    let dir = root.join(&cfg.standards_dir);
+    if !config::path_lexists(&dir) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let meta = fs::symlink_metadata(&dir)
+        .map_err(|e| format!("Cannot inspect standards directory {}: {}", dir.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Ok((
+            Vec::new(),
+            vec![format!("{} must be a regular directory (not a symlink).", cfg.standards_dir)],
+        ));
+    }
+    let rd = fs::read_dir(&dir)
+        .map_err(|e| format!("Cannot read standards directory {}: {}", dir.display(), e))?;
+    let mut files = Vec::new();
+    for item in rd {
+        let ent = item.map_err(|e| format!("Cannot read entry in {}: {}", dir.display(), e))?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".md") || name.eq_ignore_ascii_case("README.md") {
+            continue;
+        }
+        files.push((name, ent.path()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut standards: Vec<Standard> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut seen_ids: BTreeMap<String, String> = BTreeMap::new();
+    for (name, path) in files {
+        let rel = format!("{}/{}", cfg.standards_dir, name);
+        let fmeta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                errors.push(format!("{}: cannot stat ({}).", rel, e));
+                continue;
+            }
+        };
+        if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+            errors.push(format!("{}: must be a regular file (not a symlink).", rel));
+            continue;
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: cannot read ({}).", rel, e));
+                continue;
+            }
+        };
+        match parse_standard_file(&rel, &raw) {
+            Ok(std_doc) => {
+                if let Some(prev) = seen_ids.get(&std_doc.id) {
+                    errors.push(format!("{}: duplicate standard id '{}' (already defined in {}).", rel, std_doc.id, prev));
+                    continue;
+                }
+                seen_ids.insert(std_doc.id.clone(), rel);
+                standards.push(std_doc);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    for s in &standards {
+        if !s.superseded_by.is_empty() && !seen_ids.contains_key(&s.superseded_by) {
+            errors.push(format!(
+                "{}: superseded_by target '{}' not found in {}.",
+                s.file, s.superseded_by, cfg.standards_dir
+            ));
+        }
+    }
+    standards.sort_by(|a, b| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)).then_with(|| a.id.cmp(&b.id)));
+    Ok((standards, errors))
+}
+
+pub fn active_for_project<'a>(standards: &'a [Standard], project_rel: &str) -> Vec<&'a Standard> {
+    let proj_lower = project_rel.to_ascii_lowercase();
+    let base = Path::new(project_rel)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let group = project_rel
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    standards
+        .iter()
+        .filter(|s| {
+            if s.status != "active" {
+                return false;
+            }
+            for sc in parse_csv(&s.scope) {
+                let low = sc.to_ascii_lowercase();
+                if low == "all" || low == "code" || low == proj_lower || low == base || low == group {
+                    return true;
+                }
+                if proj_lower.contains(&low) {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+pub fn standard_to_json(s: &Standard, include_body: bool) -> Value {
+    let mut fields = vec![
+        ("id".to_string(), Value::Str(s.id.clone())),
+        ("title".to_string(), Value::Str(s.title.clone())),
+        ("status".to_string(), Value::Str(s.status.clone())),
+        ("severity".to_string(), Value::Str(s.severity.clone())),
+        ("scope".to_string(), Value::Str(s.scope.clone())),
+        ("tags".to_string(), Value::Arr(s.tags.iter().map(|t| Value::Str(t.clone())).collect())),
+        ("updated".to_string(), Value::Str(s.updated.clone())),
+        ("supersededBy".to_string(), if s.superseded_by.is_empty() { Value::Null } else { Value::Str(s.superseded_by.clone()) }),
+        ("file".to_string(), Value::Str(s.file.clone())),
+        ("rule".to_string(), Value::Str(s.rule.clone())),
+    ];
+    if include_body {
+        fields.push(("enforce".to_string(), Value::Str(s.enforce.clone())));
+        fields.push(("rationale".to_string(), Value::Str(s.rationale.clone())));
+        fields.push(("history".to_string(), Value::Arr(s.history.iter().map(|h| Value::Str(h.clone())).collect())));
+        fields.push(("body".to_string(), Value::Str(s.body.clone())));
+    }
+    Value::Obj(fields)
+}
+
+fn resolve_standard<'a>(standards: &'a [Standard], query: &str) -> Result<&'a Standard, String> {
+    let q = norm_id(query);
+    if q.is_empty() {
+        return Err("Supply a standard ID.".to_string());
+    }
+    if let Some(exact) = standards.iter().find(|s| s.id == q) {
+        return Ok(exact);
+    }
+    let matches: Vec<&Standard> = standards.iter().filter(|s| s.id.starts_with(&q)).collect();
+    if matches.is_empty() {
+        return Err(format!("Standard '{}' not found.", query));
+    }
+    if matches.len() > 1 {
+        let ids: Vec<&str> = matches.iter().map(|s| s.id.as_str()).collect();
+        return Err(format!("Ambiguous standard ID '{}': matched {}.", query, ids.join(", ")));
+    }
+    Ok(matches[0])
+}
+
+fn cmd_init(root: &Path, cfg: &Config) -> Result<(), String> {
+    let dir = root.join(&cfg.standards_dir);
+    if !config::path_lexists(&dir) {
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
+    }
+    let readme = dir.join("README.md");
+    if !config::path_lexists(&readme) {
+        rt::publish_file_atomic(&dir, "README.md", STANDARDS_README)?;
+        println!("Initialized {}/README.md", cfg.standards_dir);
+    } else {
+        println!("{}/README.md already exists (left untouched).", cfg.standards_dir);
+    }
+    Ok(())
+}
+
+fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut show_all = false;
+    let mut as_json = false;
+    let mut severity: Option<String> = None;
+    let mut scope: Option<String> = None;
+    let mut tag: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => { show_all = true; i += 1; }
+            "--json" => { as_json = true; i += 1; }
+            flag @ ("--severity" | "--scope" | "--tag") => {
+                if i + 1 >= args.len() {
+                    return Err(format!("Missing value for {}", flag));
+                }
+                let val = args[i + 1].to_ascii_lowercase();
+                match flag {
+                    "--severity" => severity = Some(val),
+                    "--scope" => scope = Some(val),
+                    "--tag" => tag = Some(val),
+                    _ => {}
+                }
+                i += 2;
+            }
+            other => return Err(format!("Unknown option for standards list: {}", other)),
+        }
+    }
+    let (standards, errors) = load_all(root, cfg)?;
+    let filtered: Vec<&Standard> = standards
+        .iter()
+        .filter(|s| show_all || s.status == "active")
+        .filter(|s| severity.as_deref().map(|v| s.severity == v).unwrap_or(true))
+        .filter(|s| {
+            scope
+                .as_deref()
+                .map(|v| parse_csv(&s.scope).iter().any(|sc| sc.eq_ignore_ascii_case(v)))
+                .unwrap_or(true)
+        })
+        .filter(|s| {
+            tag.as_deref()
+                .map(|v| s.tags.iter().any(|t| t.eq_ignore_ascii_case(v)))
+                .unwrap_or(true)
+        })
+        .collect();
+
+    if as_json {
+        let doc = Value::Obj(vec![
+            ("dir".to_string(), Value::Str(cfg.standards_dir.clone())),
+            ("count".to_string(), Value::Int(filtered.len() as i64)),
+            ("errors".to_string(), Value::Arr(errors.iter().map(|e| Value::Str(e.clone())).collect())),
+            ("standards".to_string(), Value::Arr(filtered.iter().map(|s| standard_to_json(s, false)).collect())),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!(
+        "rattleproject standards · {} ({} shown, {} error(s))",
+        cfg.standards_dir, filtered.len(), errors.len()
+    );
+    for e in &errors {
+        println!("  [ERR] {}", e);
+    }
+    if filtered.is_empty() {
+        println!("  (no matching standards — run rattleproject standards init / add)");
+        return Ok(());
+    }
+    for s in &filtered {
+        let sup = if s.superseded_by.is_empty() {
+            String::new()
+        } else {
+            format!(" -> {}", s.superseded_by)
+        };
+        let status_note = if s.status == "active" {
+            String::new()
+        } else {
+            format!("/{}", s.status)
+        };
+        println!(
+            "  [{}{}] {} ({}) {}  [{}]{}",
+            s.severity, status_note, s.id, s.scope, s.title, s.tags.join(", "), sup
+        );
+    }
+    Ok(())
+}
+
+fn cmd_show(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject standards show ID [--json]".to_string());
+    }
+    let id = &args[0];
+    let as_json = match &args[1..] {
+        [] => false,
+        [f] if f == "--json" => true,
+        _ => return Err("Use: rattleproject standards show ID [--json]".to_string()),
+    };
+    let (standards, _) = load_all(root, cfg)?;
+    let s = resolve_standard(&standards, id)?;
+    if as_json {
+        println!("{}", json::to_json_pretty(&standard_to_json(s, true)));
+        return Ok(());
+    }
+    let raw = fs::read_to_string(root.join(&s.file))
+        .map_err(|e| format!("Cannot read {}: {}", s.file, e))?;
+    print!("{}", raw);
+    if !raw.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+fn cmd_search(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject standards search QUERY [--all] [--json]".to_string());
+    }
+    let query = args[0].trim();
+    if query.is_empty() {
+        return Err("Supply a nonblank search query.".to_string());
+    }
+    let mut show_all = false;
+    let mut as_json = false;
+    for a in &args[1..] {
+        match a.as_str() {
+            "--all" => show_all = true,
+            "--json" => as_json = true,
+            other => return Err(format!("Unknown option for standards search: {}", other)),
+        }
+    }
+    let needle = query.to_ascii_lowercase();
+    let (standards, _) = load_all(root, cfg)?;
+    let mut hits: Vec<(&Standard, Vec<(usize, String)>)> = Vec::new();
+    for s in &standards {
+        if !show_all && s.status != "active" {
+            continue;
+        }
+        let header_hit = s.id.to_ascii_lowercase().contains(&needle)
+            || s.title.to_ascii_lowercase().contains(&needle)
+            || s.scope.to_ascii_lowercase().contains(&needle)
+            || s.tags.iter().any(|t| t.to_ascii_lowercase().contains(&needle));
+        let mut line_hits = Vec::new();
+        for (idx, line) in s.body.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&needle) {
+                line_hits.push((idx + 1, line.trim().to_string()));
+            }
+        }
+        if header_hit || !line_hits.is_empty() {
+            hits.push((s, line_hits));
+        }
+    }
+    if as_json {
+        let rows: Vec<Value> = hits
+            .iter()
+            .map(|(s, lines)| {
+                let lrows: Vec<Value> = lines
+                    .iter()
+                    .map(|(ln, txt)| {
+                        Value::Obj(vec![
+                            ("line".to_string(), Value::Int(*ln as i64)),
+                            ("text".to_string(), Value::Str(txt.clone())),
+                        ])
+                    })
+                    .collect();
+                Value::Obj(vec![
+                    ("id".to_string(), Value::Str(s.id.clone())),
+                    ("title".to_string(), Value::Str(s.title.clone())),
+                    ("severity".to_string(), Value::Str(s.severity.clone())),
+                    ("status".to_string(), Value::Str(s.status.clone())),
+                    ("scope".to_string(), Value::Str(s.scope.clone())),
+                    ("file".to_string(), Value::Str(s.file.clone())),
+                    ("matches".to_string(), Value::Arr(lrows)),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("query".to_string(), Value::Str(query.to_string())),
+            ("total".to_string(), Value::Int(rows.len() as i64)),
+            ("hits".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!("rattleproject standards search \"{}\" · {} hit(s)", query, hits.len());
+    for (s, lines) in &hits {
+        println!("  [{}] {} ({}) {}  — {}", s.severity, s.id, s.scope, s.title, s.file);
+        for (ln, txt) in lines.iter().take(3) {
+            println!("      L{}: {}", ln, txt);
+        }
+    }
+    Ok(())
+}
+
+fn write_replace_atomic(dir: &Path, filename: &str, content: &str) -> Result<(), String> {
+    let target = dir.join(filename);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".rattleproject-std-{}-{}.tmp", std::process::id(), nanos);
+    let tmp_path = dir.join(&tmp_name);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("Cannot create temp file {}: {}", tmp_path.display(), e))?;
+    use std::io::Write;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Cannot write {}: {}", tmp_path.display(), e));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Cannot replace {}: {}", target.display(), e));
+    }
+    if let Ok(df) = rt::open_dir_nofollow(dir) {
+        let _ = df.sync_all();
+    }
+    Ok(())
+}
+
+fn cmd_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject standards add ID TITLE --rule TEXT [--enforce TEXT] [--why TEXT] [--severity critical|high|normal] [--scope S] [--tags t1,t2] [--supersedes OLD_ID]".to_string());
+    }
+    let id = norm_id(&args[0]);
+    if !valid_id(&id) {
+        return Err("Use 1-32 ASCII letters, digits, '-' or '_' for standard ID.".to_string());
+    }
+    let title = args[1].trim();
+    if title.is_empty() || title.starts_with('-') || config::has_control_chars(title) {
+        return Err("Supply one nonblank line for TITLE before options.".to_string());
+    }
+    let mut rule: Option<String> = None;
+    let mut enforce = String::new();
+    let mut rationale = String::new();
+    let mut severity = "high".to_string();
+    let mut scope = "all".to_string();
+    let mut tags: Vec<String> = Vec::new();
+    let mut supersedes: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if i + 1 >= args.len() {
+            return Err(format!("Missing value for {}", args[i]));
+        }
+        let val = args[i + 1].clone();
+        match args[i].as_str() {
+            "--rule" => rule = Some(val),
+            "--enforce" => enforce = val,
+            "--why" => rationale = val,
+            "--severity" => {
+                if !matches!(val.as_str(), "critical" | "high" | "normal") {
+                    return Err("Use --severity critical|high|normal.".to_string());
+                }
+                severity = val;
+            }
+            "--scope" => {
+                if val.trim().is_empty() || config::has_control_chars(&val) {
+                    return Err("Supply a nonblank single-line --scope.".to_string());
+                }
+                scope = val;
+            }
+            "--tags" => tags = parse_csv(&val),
+            "--supersedes" => supersedes = Some(norm_id(&val)),
+            other => return Err(format!("Unknown option for standards add: {}", other)),
+        }
+        i += 2;
+    }
+    let rule_text = rule.ok_or_else(|| "Supply --rule TEXT.".to_string())?;
+    if rule_text.trim().is_empty() {
+        return Err("Supply nonblank --rule TEXT.".to_string());
+    }
+
+    let (standards, _) = load_all(root, cfg)?;
+    if standards.iter().any(|s| s.id == id) {
+        return Err(format!("Standard '{}' already exists (use 'rattleproject standards update').", id));
+    }
+    let old_to_update = match supersedes {
+        Some(ref old_id) => Some(resolve_standard(&standards, old_id)?.clone()),
+        None => None,
+    };
+
+    let dir = root.join(&cfg.standards_dir);
+    if !config::path_lexists(&dir) {
+        cmd_init(root, cfg)?;
+    }
+    let today = crate::today_ymd();
+    let filename = format!("{}.md", slugify(&id, title));
+    let rel_file = format!("{}/{}", cfg.standards_dir, filename);
+    let mut history = vec![format!("{}: Created.", today)];
+    if let Some(ref old) = old_to_update {
+        history.push(format!("{}: Supersedes {}.", today, old.id));
+    }
+    let doc = Standard {
+        id: id.clone(),
+        title: title.to_string(),
+        status: "active".to_string(),
+        severity,
+        scope,
+        tags,
+        updated: today.clone(),
+        superseded_by: String::new(),
+        file: rel_file.clone(),
+        rule: rule_text.trim().to_string(),
+        enforce: enforce.trim().to_string(),
+        rationale: rationale.trim().to_string(),
+        history,
+        body: String::new(),
+    };
+    rt::publish_file_atomic(&dir, &filename, &render_standard(&doc))?;
+
+    if let Some(mut old) = old_to_update {
+        old.status = "superseded".to_string();
+        old.superseded_by = id.clone();
+        old.updated = today.clone();
+        old.history.push(format!("{}: Superseded by {}.", today, id));
+        let old_name = Path::new(&old.file)
+            .file_name()
+            .ok_or_else(|| "Invalid existing standard filename.".to_string())?
+            .to_string_lossy()
+            .into_owned();
+        write_replace_atomic(&dir, &old_name, &render_standard(&old))?;
+        println!("Added {} ({}) and marked {} superseded.", id, rel_file, old.id);
+    } else {
+        println!("Added {} ({})", id, rel_file);
+    }
+    Ok(())
+}
+
+fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() < 3 || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject standards update ID [--title T] [--rule TEXT] [--enforce TEXT] [--why TEXT] [--severity S] [--scope S] [--tags T] [--status active|deprecated|superseded] [--superseded-by OTHER] [--note CHANGE]".to_string());
+    }
+    let (standards, _) = load_all(root, cfg)?;
+    let mut doc = resolve_standard(&standards, &args[0])?.clone();
+    let mut note: Option<String> = None;
+    let mut changed: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if i + 1 >= args.len() {
+            return Err(format!("Missing value for {}", args[i]));
+        }
+        let val = args[i + 1].clone();
+        match args[i].as_str() {
+            "--title" => {
+                if val.trim().is_empty() || config::has_control_chars(&val) {
+                    return Err("Supply one nonblank line for --title.".to_string());
+                }
+                doc.title = val;
+                changed.push("title");
+            }
+            "--rule" => {
+                if val.trim().is_empty() {
+                    return Err("Supply nonblank --rule TEXT.".to_string());
+                }
+                doc.rule = val.trim().to_string();
+                changed.push("rule");
+            }
+            "--enforce" => { doc.enforce = val.trim().to_string(); changed.push("enforce"); }
+            "--why" => { doc.rationale = val.trim().to_string(); changed.push("rationale"); }
+            "--severity" => {
+                if !matches!(val.as_str(), "critical" | "high" | "normal") {
+                    return Err("Use --severity critical|high|normal.".to_string());
+                }
+                doc.severity = val;
+                changed.push("severity");
+            }
+            "--scope" => {
+                if val.trim().is_empty() || config::has_control_chars(&val) {
+                    return Err("Supply a nonblank single-line --scope.".to_string());
+                }
+                doc.scope = val;
+                changed.push("scope");
+            }
+            "--tags" => { doc.tags = parse_csv(&val); changed.push("tags"); }
+            "--status" => {
+                if !matches!(val.as_str(), "active" | "deprecated" | "superseded") {
+                    return Err("Use --status active|deprecated|superseded.".to_string());
+                }
+                doc.status = val;
+                changed.push("status");
+            }
+            "--superseded-by" => {
+                let target = resolve_standard(&standards, &val)?;
+                if target.id == doc.id {
+                    return Err("A standard cannot supersede itself.".to_string());
+                }
+                doc.superseded_by = target.id.clone();
+                changed.push("superseded_by");
+            }
+            "--note" => note = Some(val),
+            other => return Err(format!("Unknown option for standards update: {}", other)),
+        }
+        i += 2;
+    }
+    if changed.is_empty() && note.is_none() {
+        return Err("Supply at least one field to update.".to_string());
+    }
+    if doc.status == "superseded" && doc.superseded_by.is_empty() {
+        return Err("Status 'superseded' requires --superseded-by ID.".to_string());
+    }
+    let today = crate::today_ymd();
+    doc.updated = today.clone();
+    let summary = match note {
+        Some(n) => n,
+        None => format!("Updated {}.", changed.join(", ")),
+    };
+    doc.history.push(format!("{}: {}", today, summary));
+    let dir = root.join(&cfg.standards_dir);
+    let fname = Path::new(&doc.file)
+        .file_name()
+        .ok_or_else(|| "Invalid standard filename.".to_string())?
+        .to_string_lossy()
+        .into_owned();
+    write_replace_atomic(&dir, &fname, &render_standard(&doc))?;
+    println!("Updated {} ({})", doc.id, doc.file);
+    Ok(())
+}
+
+fn cmd_check(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut require = false;
+    let mut as_json = false;
+    let mut selector: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--require" => require = true,
+            "--json" => as_json = true,
+            other if other.starts_with('-') => return Err(format!("Unknown option for standards check: {}", other)),
+            other => {
+                if selector.is_some() {
+                    return Err("Use: rattleproject standards check [SELECTOR] [--require] [--json]".to_string());
+                }
+                selector = Some(other.to_string());
+            }
+        }
+    }
+    let (standards, mut errors) = load_all(root, cfg)?;
+    let selected_rel = if let Some(ref sel) = selector {
+        let entries = config::discover_projects(root, cfg, false)?;
+        Some(config::select_project(&entries, sel)?.rel.clone())
+    } else {
+        None
+    };
+    let applicable: Vec<&Standard> = match selected_rel.as_deref() {
+        Some(rel) => active_for_project(&standards, rel),
+        None => standards.iter().filter(|s| s.status == "active").collect(),
+    };
+    let critical_count = applicable.iter().filter(|s| s.severity == "critical").count();
+    if require && applicable.is_empty() {
+        errors.push(format!("No active standards found under {}/ (--require).", cfg.standards_dir));
+    }
+
+    if as_json {
+        let doc = Value::Obj(vec![
+            ("ok".to_string(), Value::Bool(errors.is_empty())),
+            ("dir".to_string(), Value::Str(cfg.standards_dir.clone())),
+            ("project".to_string(), json::opt_str(selected_rel.as_deref())),
+            ("total".to_string(), Value::Int(standards.len() as i64)),
+            ("active".to_string(), Value::Int(applicable.len() as i64)),
+            ("critical".to_string(), Value::Int(critical_count as i64)),
+            ("errors".to_string(), Value::Arr(errors.iter().map(|e| Value::Str(e.clone())).collect())),
+            ("standards".to_string(), Value::Arr(applicable.iter().map(|s| standard_to_json(s, false)).collect())),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+    } else {
+        let scope_note = selected_rel.as_deref().unwrap_or("workspace");
+        println!(
+            "rattleproject standards check · {} · {} active ({} critical) · {} error(s)",
+            scope_note, applicable.len(), critical_count, errors.len()
+        );
+        for e in &errors {
+            println!("  [ERR] {}", e);
+        }
+        if errors.is_empty() {
+            println!("  [OK]   All standards files are valid.");
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("standards check found {} error(s).", errors.len()));
+    }
+    Ok(())
+}
+
+pub fn cmd_standards(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!(
+            "rattleproject standards — consultable, searchable, enforceable workspace standards\n\n\
+             Subcommands:\n  \
+               standards init\n  \
+               standards list [--all] [--severity S] [--scope S] [--tag T] [--json]\n  \
+               standards show ID [--json]\n  \
+               standards search QUERY [--all] [--json]\n  \
+               standards add ID TITLE --rule TEXT [--enforce TEXT] [--why TEXT] [--severity S] [--scope S] [--tags T] [--supersedes OLD_ID]\n  \
+               standards update ID [--title T] [--rule TEXT] [--enforce TEXT] [--why TEXT] [--severity S] [--scope S] [--tags T] [--status S] [--superseded-by OTHER] [--note TEXT]\n  \
+               standards check [SELECTOR] [--require] [--json]"
+        );
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "init" => cmd_init(root, cfg),
+        "list" => cmd_list(root, cfg, &args[1..]),
+        "show" => cmd_show(root, cfg, &args[1..]),
+        "search" => cmd_search(root, cfg, &args[1..]),
+        "add" => cmd_add(root, cfg, &args[1..]),
+        "update" => cmd_update(root, cfg, &args[1..]),
+        "check" => cmd_check(root, cfg, &args[1..]),
+        other => Err(format!("Unknown standards subcommand: {}. Run 'rattleproject standards --help'.", other)),
+    }
+}

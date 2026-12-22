@@ -5,6 +5,7 @@ mod json;
 mod render;
 mod rt;
 mod rules;
+mod standards;
 mod version;
 
 use config::{Config, ProjectEntry, LINK_FILE, LOG_NAME};
@@ -50,6 +51,7 @@ Commands:
   path SELECTOR            Print the resolved project directory (local or link target)
   head SELECTOR            Verify and print just the 64-char hex head for a project
   goal <subcmd>            Closed-loop goals: status|gaps|verify|next|add|decompose|wire|constraint|park|converge
+  standards <subcmd>       Workspace standards: init|list|show|search|add|update|check
   run PROJECT [--] <args...>
                            Exec rattletassk directly inside PROJECT (or its link target)
 
@@ -126,7 +128,7 @@ fn parse_flags(args: &[String]) -> Result<(bool, FlagSet), String> {
     Ok((false, fs))
 }
 
-fn today_ymd() -> String {
+pub fn today_ymd() -> String {
     // Compute UTC calendar date from UNIX_EPOCH using Howard Hinnant's civil algorithm.
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1222,6 +1224,9 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     let blocked: Vec<&RankedTask> = all_tasks.iter().filter(|t| t.status == "blocked").collect();
     let eligible: Vec<&RankedTask> = all_tasks.iter().filter(|t| !t.action.is_empty() && t.status != "review").collect();
     let errs: Vec<&LoadedProject> = loaded.iter().filter(|lp| lp.error.is_some()).collect();
+    let (all_standards, std_errors) = standards::load_all(root, cfg).unwrap_or_else(|e| (Vec::new(), vec![e]));
+    let active_std_count = all_standards.iter().filter(|s| s.status == "active").count();
+    let critical_std_count = all_standards.iter().filter(|s| s.status == "active" && s.severity == "critical").count();
 
     let mut active_constraints: Vec<(String, u64, &'static str, String)> = Vec::new();
     for lp in &loaded {
@@ -1362,6 +1367,15 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             ("blocked".to_string(), Value::Int(blocked.len() as i64)),
             ("eligible".to_string(), Value::Int(eligible.len() as i64)),
             ("constraints".to_string(), Value::Arr(constraints_json)),
+            (
+                "standards".to_string(),
+                Value::Obj(vec![
+                    ("dir".to_string(), Value::Str(cfg.standards_dir.clone())),
+                    ("active".to_string(), Value::Int(active_std_count as i64)),
+                    ("critical".to_string(), Value::Int(critical_std_count as i64)),
+                    ("errors".to_string(), Value::Int(std_errors.len() as i64)),
+                ]),
+            ),
             ("pendingReviews".to_string(), Value::Arr(pending_reviews_json)),
             ("activeClaims".to_string(), Value::Arr(active_claims_json)),
             ("blockedTasks".to_string(), Value::Arr(blocked_tasks_json)),
@@ -1383,6 +1397,12 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         "  Queue: {} review · {} claimed · {} blocked · {} eligible",
         reviews.len(), claims.len(), blocked.len(), eligible.len()
     );
+    if active_std_count > 0 || !std_errors.is_empty() {
+        println!(
+            "  Standards: {} active ({} critical, {} err) — run rattleproject standards list / search <query>",
+            active_std_count, critical_std_count, std_errors.len()
+        );
+    }
     if !errs.is_empty() {
         println!("\nErrors");
         for lp in &errs {
@@ -1702,6 +1722,16 @@ fn cmd_doctor(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
         }
     }
 
+    let (stds, std_errs) = match standards::load_all(root, cfg) {
+        Ok(pair) => pair,
+        Err(e) => (Vec::new(), vec![e]),
+    };
+    let std_active = stds.iter().filter(|s| s.status == "active").count();
+    let std_critical = stds.iter().filter(|s| s.status == "active" && s.severity == "critical").count();
+    for se in &std_errs {
+        issues.push(("error".to_string(), cfg.standards_dir.clone(), se.clone()));
+    }
+
     let err_count = issues.iter().filter(|i| i.0 == "error").count();
     if as_json {
         let rows: Vec<Value> = issues
@@ -1719,6 +1749,14 @@ fn cmd_doctor(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
             ("rattletassk".to_string(), json::opt_str(cli_version.as_deref())),
             ("managed".to_string(), Value::Int(managed.len() as i64)),
             ("untracked".to_string(), Value::Int(untracked as i64)),
+            (
+                "standards".to_string(),
+                Value::Obj(vec![
+                    ("active".to_string(), Value::Int(std_active as i64)),
+                    ("critical".to_string(), Value::Int(std_critical as i64)),
+                    ("errors".to_string(), Value::Int(std_errs.len() as i64)),
+                ]),
+            ),
             ("errors".to_string(), Value::Int(err_count as i64)),
             ("issues".to_string(), Value::Arr(rows)),
         ]);
@@ -1730,6 +1768,9 @@ fn cmd_doctor(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
         );
         if let Some(ref v) = cli_version {
             println!("  [OK]   {}", v);
+        }
+        if std_errs.is_empty() && config::path_lexists(&root.join(&cfg.standards_dir)) {
+            println!("  [OK]   Standards: {} active ({} critical)", std_active, std_critical);
         }
         for (sev, subj, msg) in &issues {
             println!("  [{}] {}: {}", sev.to_ascii_uppercase(), subj, msg);
@@ -1837,6 +1878,7 @@ fn run_main() -> Result<(), String> {
         "path" => cmd_path(&root, &cfg, rest),
         "head" => cmd_head(&root, &cfg, rest),
         "goal" => goal::cmd_goal(&root, &cfg, rest),
+        "standards" => standards::cmd_standards(&root, &cfg, rest),
         "run" => cmd_run(&root, &cfg, rest),
         _ => cmd_init(&root, &cfg, &raw[idx..]),
     }

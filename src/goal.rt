@@ -6,6 +6,7 @@ use crate::config::{self, Config, ProjectEntry};
 use crate::json::{self, Value};
 use crate::rt;
 use crate::rules;
+use crate::standards;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -1857,6 +1858,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     // Read-only convergence audit packet (disregards completion status as proof)
     let gaps = discover_gaps(&graph, strict, max_corrective);
     let superseded = superseded_decisions(&graph.decisions);
+    let (all_stds, _) = standards::load_all(root, cfg).unwrap_or_else(|_| (Vec::new(), Vec::new()));
+    let ws_stds: Vec<&standards::Standard> = standards::active_for_project(&all_stds, &entry.rel);
     let (goal_count, done_goals) = graph.milestone_counts();
     let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
     let conv = convergence_label(&graph, &gaps);
@@ -1949,12 +1952,17 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
                 ])
             })
             .collect();
+        let ws_stds_json: Vec<Value> = ws_stds
+            .iter()
+            .map(|s| standards::standard_to_json(s, false))
+            .collect();
         let doc = Value::Obj(vec![
             ("project".to_string(), Value::Str(entry.rel.clone())),
             ("head".to_string(), Value::Str(graph.head.clone())),
             ("projectGoal".to_string(), Value::Str(graph.project_goal.clone())),
             ("convergence".to_string(), Value::Str(conv.to_string())),
             ("verified".to_string(), Value::Bool(verified)),
+            ("workspaceStandards".to_string(), Value::Arr(ws_stds_json)),
             ("invariants".to_string(), Value::Arr(invariants_json)),
             ("constraints".to_string(), Value::Arr(constraints_json)),
             ("goals".to_string(), Value::Arr(goals_json)),
@@ -2000,6 +2008,13 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         println!("\nSuperseded constraints ({})", superseded_tagged.len());
         for (seq, kind, body, by) in &superseded_tagged {
             println!("  - [{}] #{}: {} [superseded by #{}]", kind, seq, body, by);
+        }
+    }
+    if !ws_stds.is_empty() {
+        println!("\nWorkspace standards ({} active)", ws_stds.len());
+        for s in &ws_stds {
+            let tag = if s.severity == "critical" { "[CRITICAL]" } else { "[standard]" };
+            println!("  - {} {} ({}): {}", tag, s.id, s.severity, s.title);
         }
     }
     println!("\nDecisions ({})", plain_decisions.len());

@@ -98,12 +98,14 @@ Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
 | `path SELECTOR` | Print the resolved target directory for a local or linked project |
 | `head SELECTOR` | Verify and print just the 64-char hex head for guarded `rattletassk --at` writes |
 | `goal status\|gaps\|verify\|next\|add\|decompose\|wire\|constraint\|park\|converge` | Closed-loop hierarchical goals, first-class non-negotiable constraints (`invariant`/`one-way-door`/`scope`/`constraint`), `goal wire` / `--adopt-task` prerequisite wiring, gap discovery (including strict `missing_criteria` done-oracle enforcement), parked dispositions, round-based bounded corrective breaker (`--round TAG`, `--max-corrective 3`), Spec Kit-style convergence audit/append, and evidence-gated verification (exit 0 only when verified) |
+| `standards init\|list\|show\|search\|add\|update\|check` | Consultable, searchable, enforceable, updatable workspace standards under `<root>/standards/` (validated in `doctor`, summarized in `brief`, injected into `goal converge`) |
 | `run PROJECT [--] <args...>` | `chdir` + `exec` straight into `rattletassk` for a project (zero I/O wrapping) |
 
 ## Source layout
 
 - `src/rules.rt` — `#![dialect(Rattle)]` proved `#[total]` contracts (link/adopt guards, leap-year calendar validation, priority/action ranking, goal verification, convergence classification, strict criteria gap check)
-- `src/goal.rt` — Closed-loop Goal → Subgoal → Task DAG replay, first-class constraint management, gap discovery (`missing_criteria` under `--strict`), convergence telemetry, and `goal add`/`decompose`/`constraint` composers
+- `src/goal.rt` — Closed-loop Goal → Subgoal → Task DAG replay, first-class constraint management, gap discovery (`missing_criteria` under `--strict`), convergence telemetry, and `goal add`/`decompose`/`wire`/`constraint` composers
+- `src/standards.rt` — Workspace standards Markdown parser, search, update/supersession, and validation (`standards init|list|show|search|add|update|check`)
 - `src/json.rt` — Zero-dependency strict JSON parser & pretty serializer
 - `src/config.rt` — Config, link resolution, parent-dir discovery, safe paths, selectors
 - `src/render.rt` — Fence-aware README template rendering & task-ID validation

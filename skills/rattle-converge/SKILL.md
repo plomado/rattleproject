@@ -14,10 +14,12 @@ Closed-loop, evidence-gated execution workflow over `rattleproject` + `rattletas
 Run from anywhere inside the workspace:
 ```sh
 rattleproject doctor
+rattleproject standards list
+rattleproject standards search "<topic>"
 rattleproject goal status [SELECTOR]
 rattleproject goal next [SELECTOR]
 ```
-Check `activeClaims` and `supersededBy` before touching anything. Never take over another worker's claim or act on a superseded decision.
+Check `workspaceStandards`, `activeClaims`, and `supersededBy` before touching anything. Never take over another worker's claim or act on a superseded decision/standard.
 
 ### 2. Minimal upfront seed (define & decompose)
 Seed only what matters upfront — the root goal, an observable done oracle (`--criteria`), hard non-negotiables / one-way doors / scope boundaries, and an independent reviewer. Do **not** over-specify two-way doors or write heavy PRDs before building; build fast and discover additional tasks empirically via `goal decompose` and `goal converge --append`.
@@ -63,7 +65,7 @@ rattleproject goal converge SELECTOR --json --strict
 ```
 Spawn a **fresh-context read-only subagent** with ONLY the project path and that JSON packet. Instruct it to:
 - **Disregard `done` status and claimed evidence as proof.**
-- Check every active `invariants` entry (non-negotiable constraint / one-way door / scope boundary) from `goal converge --json` first — any violation is **`critical`** severity.
+- Check every active `invariants` entry and every `critical` entry in `workspaceStandards` from `goal converge --json` first — any violation is **`critical`** severity.
 - Inspect actual files, tests, links, and command outputs against every non-superseded decision, goal criterion, and task.
 - Verify no human-time artifacts were deleted and no unrequested destructive changes occurred.
 - Return findings classified as `missing`, `partial`, `contradicts`, or `unrequested` (with `critical`/`high`/`medium`/`low` severity, source ref, and observed evidence), OR return `APPROVED (0 findings)`.
