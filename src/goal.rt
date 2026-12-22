@@ -1793,7 +1793,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             .map(|t| has_round_child(&graph, &goal_node, t))
             .unwrap_or(false);
         let attempts = attempts_for_node(&graph, &goal_node);
-        if !force && !already_in_round && rules::corrective_budget_exhausted(attempts, max_corrective) {
+        let allow_same_round = already_in_round && !goal_node.done && attempts <= max_corrective;
+        if !force && !allow_same_round && rules::corrective_budget_exhausted(attempts, max_corrective) {
             return Err(format!(
                 "Corrective budget exhausted for {} ({}/{} attempts). Stop looping and escalate to the owner, or re-run with --force.",
                 goal_id, attempts, max_corrective

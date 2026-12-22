@@ -991,7 +991,7 @@ class GoalEngineTests(unittest.TestCase):
         self.assertNotEqual(v_esc.returncode, 0)
         self.assertTrue(json.loads(v_esc.stdout)["escalate"])
 
-        # --force allows round r3
+        # --force allows round r3 (now attempts == 3 > max-corrective 2)
         r3_ok = self.rp(
             "goal", "converge", "rounds", "--append", root_id,
             "--round", "r3",
@@ -1001,6 +1001,35 @@ class GoalEngineTests(unittest.TestCase):
             "--max-corrective", "2", "--force", "--agent", w,
         )
         self.assertEqual(r3_ok.returncode, 0, r3_ok.stderr)
+
+        # Recycling --round r1 when attempts (3) > max-corrective (2) MUST be blocked without --force
+        r1_over = self.rp(
+            "goal", "converge", "rounds", "--append", root_id,
+            "--round", "r1",
+            "--type", "partial", "--severity", "medium",
+            "--source", "audit-r1-recycle", "--evidence", "Over budget recycle",
+            "--work", "Bypass attempt", "--done", "Blocked",
+            "--max-corrective", "2", "--agent", w,
+        )
+        self.assertNotEqual(r1_over.returncode, 0)
+        self.assertIn("budget exhausted", r1_over.stderr)
+
+        # Re-completing the goal at budget ceiling (attempts == 3, max-corrective == 3)
+        # MUST block recycling --round r1 without --force (cannot reopen via recycled tag!)
+        for task_row in json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"]:
+            if task_row["status"] == "open":
+                self.complete_leaf(proj, w, task_row["task"], "Ran remediation check.", "Remediation verified cleanly.")
+        self.submit_and_approve(proj, w, "peer", root_id, "All rounds complete.", "Peer re-approved.")
+        r1_reopen_blk = self.rp(
+            "goal", "converge", "rounds", "--append", root_id,
+            "--round", "r1",
+            "--type", "partial", "--severity", "medium",
+            "--source", "audit-r1-after-done", "--evidence", "Recycled tag after completion",
+            "--work", "Bypass reopen", "--done", "Blocked",
+            "--max-corrective", "3", "--agent", w,
+        )
+        self.assertNotEqual(r1_reopen_blk.returncode, 0)
+        self.assertIn("budget exhausted", r1_reopen_blk.stderr)
 
     def test_goal_wire_and_decompose_adopt_task(self):
         self.assertEqual(
@@ -1091,6 +1120,41 @@ class GoalEngineTests(unittest.TestCase):
                 self.assertIn(f"{pname} invariant {idx}", bw_all)
         bw_j = json.loads(self.rp("brief", "--json").stdout)
         self.assertEqual(len(bw_j["constraints"]), 10)
+
+        # Single-project brief fallback: when rattletassk read fails, warn to stderr
+        # and still extract active constraints from brief --json's decisions slice.
+        shim_dir = self.root / "brief-shim-bin"
+        shim_dir.mkdir()
+        fake_brief = json.dumps({
+            "project": "proj-a",
+            "decisions": [{"seq": 10, "text": "[invariant] Fallback invariant survives read error"}],
+            "omitted": {"decisions": 0},
+        })
+        shim = shim_dir / "rattletassk"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"read\" ]; then\n"
+            "  echo 'simulated read failure' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+            "if [ \"$1\" = \"brief\" ] && [ \"$2\" = \"--json\" ]; then\n"
+            f"  printf '%s\\n' '{fake_brief}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo 'fake brief'\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        shim_env = dict(PATH=f"{shim_dir}:/usr/bin:/bin", HOME=self.env["HOME"])
+        fb = subprocess.run(
+            [str(self.bin), "brief", "proj-a", "--json"],
+            cwd=self.root, env=shim_env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertIn("using brief slice", fb.stderr)
+        fb_j = json.loads(fb.stdout)
+        self.assertEqual(len(fb_j["constraints"]), 1)
+        self.assertIn("Fallback invariant", fb_j["constraints"][0]["text"])
 
 
 if __name__ == "__main__":

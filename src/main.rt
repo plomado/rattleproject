@@ -1121,6 +1121,32 @@ fn cmd_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn active_constraints_from_pairs(pairs: &[(u64, String)]) -> Vec<(u64, &'static str, String)> {
+    let sup = goal::superseded_decisions(pairs);
+    let mut out: Vec<(u64, &'static str, String)> = Vec::new();
+    for (seq, text) in pairs {
+        if sup.contains_key(seq) {
+            continue;
+        }
+        if let Some((kind, body)) = goal::parse_constraint(text) {
+            out.push((*seq, kind, body.to_string()));
+        }
+    }
+    out.sort_by_key(|(seq, _, _)| *seq);
+    out
+}
+
+fn decisions_from_brief(b: &Value) -> Vec<(u64, String)> {
+    b.get("decisions")
+        .and_then(|v| v.as_arr())
+        .map(|decs| {
+            decs.iter()
+                .map(|d| (get_i64(d, "seq").max(0) as u64, get_str(d, "text").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     let mut as_json = false;
     let mut all_constraints = false;
@@ -1142,18 +1168,19 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if let Some(ref sel) = selector {
         let chosen = config::select_project(&entries, sel)?;
         let (target_dir, _) = config::resolve_managed_target(chosen)?;
+        let brief_val = rt::fetch_json(&["brief", "--json"], &target_dir)?;
         let constraints = match goal::load_active_constraints(&target_dir) {
             Ok(list) => list,
             Err(err) => {
                 eprintln!(
-                    "Warning: {}: failed to load full constraints ({}).",
+                    "Warning: {}: failed to load full constraints ({}); using brief slice.",
                     chosen.rel, err
                 );
-                Vec::new()
+                active_constraints_from_pairs(&decisions_from_brief(&brief_val))
             }
         };
         if as_json {
-            let mut val = rt::fetch_json(&["brief", "--json"], &target_dir)?;
+            let mut val = brief_val;
             let c_json: Vec<Value> = constraints
                 .iter()
                 .map(|(seq, kind, text)| {
@@ -1204,15 +1231,7 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             .and_then(|v| v.get("decisions"))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let brief_slice: Vec<(u64, String)> = b
-            .get("decisions")
-            .and_then(|v| v.as_arr())
-            .map(|decs| {
-                decs.iter()
-                    .map(|d| (get_i64(d, "seq").max(0) as u64, get_str(d, "text").to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let brief_slice = decisions_from_brief(b);
         let pairs: Vec<(u64, String)> = if omitted_decs > 0 {
             match lp.target_dir.as_deref() {
                 Some(tdir) => match goal::load_decisions(tdir) {
@@ -1230,18 +1249,7 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         } else {
             brief_slice
         };
-        let sup = goal::superseded_decisions(&pairs);
-        let mut proj_constraints: Vec<(u64, &'static str, String)> = Vec::new();
-        for (seq, text) in &pairs {
-            if sup.contains_key(seq) {
-                continue;
-            }
-            if let Some((kind, body)) = goal::parse_constraint(text) {
-                proj_constraints.push((*seq, kind, body.to_string()));
-            }
-        }
-        proj_constraints.sort_by_key(|(seq, _, _)| *seq);
-        for (seq, kind, body) in proj_constraints {
+        for (seq, kind, body) in active_constraints_from_pairs(&pairs) {
             active_constraints.push((lp.entry.rel.clone(), seq, kind, body));
         }
     }
