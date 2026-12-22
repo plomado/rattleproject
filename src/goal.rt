@@ -149,6 +149,49 @@ pub fn load_decisions(target_dir: &Path) -> Result<Vec<(u64, String)>, String> {
     Ok(out)
 }
 
+pub fn load_active_constraints(target_dir: &Path) -> Result<Vec<(u64, &'static str, String)>, String> {
+    let decs = load_decisions(target_dir)?;
+    let superseded = superseded_decisions(&decs);
+    let mut out = Vec::new();
+    for (seq, text) in &decs {
+        if superseded.contains_key(seq) {
+            continue;
+        }
+        if let Some((kind, body)) = parse_constraint(text) {
+            out.push((*seq, kind, body.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_round_tag(title: &str) -> Option<&str> {
+    if !is_convergence_task(title) {
+        return None;
+    }
+    let idx = title.rfind(" [round:")?;
+    let rest = &title[idx + " [round:".len()..];
+    let tag = rest.strip_suffix(']')?;
+    if valid_round_tag(tag) {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+fn valid_round_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn has_round_child(g: &ProjectGraph, n: &Node, tag: &str) -> bool {
+    n.milestone
+        && n.needs
+            .iter()
+            .filter_map(|id| g.nodes.get(id))
+            .any(|c| parse_round_tag(&c.title) == Some(tag))
+}
+
 fn active_constraints(g: &ProjectGraph) -> Vec<(u64, &'static str, String)> {
     let superseded = superseded_decisions(&g.decisions);
     let mut out = Vec::new();
@@ -165,18 +208,28 @@ fn active_constraints(g: &ProjectGraph) -> Vec<(u64, &'static str, String)> {
 
 fn attempts_for_node(g: &ProjectGraph, n: &Node) -> u64 {
     let direct = g.corrective_attempts.get(&n.id).copied().unwrap_or(0);
-    let conv_children = if n.milestone {
-        n.needs
-            .iter()
-            .filter_map(|id| g.nodes.get(id))
-            .filter(|c| is_convergence_task(&c.title))
-            .count() as u64
+    let conv_rounds = if n.milestone {
+        let mut rounds: BTreeSet<&str> = BTreeSet::new();
+        let mut untagged = 0u64;
+        for id in &n.needs {
+            if let Some(c) = g.nodes.get(id) {
+                if is_convergence_task(&c.title) {
+                    if let Some(tag) = parse_round_tag(&c.title) {
+                        rounds.insert(tag);
+                    } else {
+                        untagged += 1;
+                    }
+                }
+            }
+        }
+        (rounds.len() as u64) + untagged
     } else {
         0
     };
     // One goal converge --append on a done goal records both a reopen and a remediation child;
     // take max so one round counts as 1 corrective attempt instead of double-counting.
-    direct.max(conv_children)
+    // Multiple findings appended with the same --round TAG collapse into 1 round.
+    direct.max(conv_rounds)
 }
 
 impl ProjectGraph {
@@ -1336,11 +1389,12 @@ struct ChildSpec {
 
 fn cmd_goal_decompose(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if args.len() < 4 {
-        return Err("Use: rattleproject goal decompose SELECTOR GOAL_ID (--task TITLE --done CRITERIA | --subgoal TITLE --criteria CRITERIA)... [--priority high|normal|low] [--reviewer NAME] [--agent WORKER]".to_string());
+        return Err("Use: rattleproject goal decompose SELECTOR GOAL_ID (--task TITLE --done CRITERIA | --subgoal TITLE --criteria CRITERIA | --adopt-task ID)... [--priority high|normal|low] [--reviewer NAME] [--agent WORKER]".to_string());
     }
     let selector = &args[0];
     let goal_prefix = &args[1];
     let mut children: Vec<ChildSpec> = Vec::new();
+    let mut adopt_prefixes: Vec<String> = Vec::new();
     let mut priority: Option<String> = None;
     let mut reviewer: Option<String> = None;
     let mut agent: Option<String> = None;
@@ -1372,6 +1426,13 @@ fn cmd_goal_decompose(root: &Path, cfg: &Config, args: &[String]) -> Result<(), 
                 });
                 i += 4;
             }
+            "--adopt-task" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --adopt-task".to_string());
+                }
+                adopt_prefixes.push(args[i + 1].clone());
+                i += 2;
+            }
             "--priority" => {
                 if i + 1 >= args.len() {
                     return Err("Missing value for --priority".to_string());
@@ -1400,13 +1461,40 @@ fn cmd_goal_decompose(root: &Path, cfg: &Config, args: &[String]) -> Result<(), 
             other => return Err(format!("Unknown option for goal decompose: {}", other)),
         }
     }
-    if children.is_empty() {
-        return Err("Supply at least one --task TITLE --done CRITERIA or --subgoal TITLE --criteria CRITERIA.".to_string());
+    if children.is_empty() && adopt_prefixes.is_empty() {
+        return Err("Supply at least one --task TITLE --done CRITERIA, --subgoal TITLE --criteria CRITERIA, or --adopt-task ID.".to_string());
     }
 
     let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
     let graph = load_graph(&target_dir)?;
     let parent_id = graph.resolve_id(goal_prefix)?;
+    let parent_node = graph.nodes.get(&parent_id).cloned()
+        .ok_or_else(|| "Resolved goal disappeared during replay.".to_string())?;
+
+    let mut seen_adopt: BTreeSet<String> = BTreeSet::new();
+    let mut to_adopt: Vec<(String, String)> = Vec::new();
+    let mut skipped_adopt = 0usize;
+    for pref in &adopt_prefixes {
+        let tid = graph.resolve_id(pref)?;
+        if tid == parent_id {
+            return Err("Cannot wire a goal to itself.".to_string());
+        }
+        if !seen_adopt.insert(tid.clone()) {
+            continue;
+        }
+        if parent_node.needs.iter().any(|x| x == &tid) {
+            skipped_adopt += 1;
+            continue;
+        }
+        let ttitle = graph.nodes.get(&tid).map(|n| n.title.clone()).unwrap_or_default();
+        to_adopt.push((tid, ttitle));
+    }
+
+    if children.is_empty() && to_adopt.is_empty() {
+        println!("All specified task(s) are already wired to {} in {}.", parent_id, entry.rel);
+        return Ok(());
+    }
+
     let worker = ensure_worker(&target_dir, agent.as_deref())?;
     let base = req_prefix();
     let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
@@ -1445,9 +1533,112 @@ fn cmd_goal_decompose(root: &Path, cfg: &Config, args: &[String]) -> Result<(), 
         created_ids.push((if spec.is_subgoal { "subgoal" } else { "task" }, cid, spec.title.clone()));
     }
 
-    println!("Decomposed {} in {} ({} child item(s), head {})", parent_id, entry.rel, created_ids.len(), head);
+    for (idx, (tid, _)) in to_adopt.iter().enumerate() {
+        let out_n = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.adopt.{}", base, idx), "needs", &parent_id, tid],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_n)?, "id").to_string();
+    }
+
+    if to_adopt.is_empty() && skipped_adopt == 0 {
+        println!("Decomposed {} in {} ({} child item(s), head {})", parent_id, entry.rel, created_ids.len(), head);
+    } else {
+        println!(
+            "Decomposed {} in {} ({} created, {} wired, {} already wired, head {})",
+            parent_id, entry.rel, created_ids.len(), to_adopt.len(), skipped_adopt, head
+        );
+    }
     for (kind, cid, title) in created_ids {
         println!("  + [{}] {} {}", kind, cid, title);
+    }
+    for (tid, title) in to_adopt {
+        println!("  ~ [wired] {} {}", tid, title);
+    }
+    Ok(())
+}
+
+fn cmd_goal_wire(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("Usage:\n  rattleproject goal wire SELECTOR GOAL_ID TASK_ID [TASK_ID...] [--agent WORKER]");
+        return Ok(());
+    }
+    if args.len() < 3 {
+        return Err("Use: rattleproject goal wire SELECTOR GOAL_ID TASK_ID [TASK_ID...] [--agent WORKER]".to_string());
+    }
+    let selector = &args[0];
+    let goal_prefix = &args[1];
+    let mut task_prefixes: Vec<String> = Vec::new();
+    let mut agent: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --agent".to_string());
+                }
+                agent = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown option for goal wire: {}", other));
+            }
+            other => {
+                task_prefixes.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if task_prefixes.is_empty() {
+        return Err("Supply at least one TASK_ID to wire.".to_string());
+    }
+
+    let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
+    let graph = load_graph(&target_dir)?;
+    let goal_id = graph.resolve_id(goal_prefix)?;
+    let goal_node = graph.nodes.get(&goal_id).cloned()
+        .ok_or_else(|| "Resolved goal disappeared during replay.".to_string())?;
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut to_wire: Vec<(String, String)> = Vec::new();
+    let mut skipped = 0usize;
+    for pref in &task_prefixes {
+        let tid = graph.resolve_id(pref)?;
+        if tid == goal_id {
+            return Err("Cannot wire a goal to itself.".to_string());
+        }
+        if !seen.insert(tid.clone()) {
+            continue;
+        }
+        if goal_node.needs.iter().any(|x| x == &tid) {
+            skipped += 1;
+            continue;
+        }
+        let ttitle = graph.nodes.get(&tid).map(|n| n.title.clone()).unwrap_or_default();
+        to_wire.push((tid, ttitle));
+    }
+
+    if to_wire.is_empty() {
+        println!("All specified task(s) are already wired to {} in {}.", goal_id, entry.rel);
+        return Ok(());
+    }
+
+    let worker = ensure_worker(&target_dir, agent.as_deref())?;
+    let base = req_prefix();
+    let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
+    for (idx, (tid, _)) in to_wire.iter().enumerate() {
+        let out_n = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.wire.{}", base, idx), "needs", &goal_id, tid],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_n)?, "id").to_string();
+    }
+    println!(
+        "Wired {} prerequisite(s) into {} in {} ({} already wired, head {})",
+        to_wire.len(), goal_id, entry.rel, skipped, head
+    );
+    for (tid, title) in to_wire {
+        println!("  ~ [wired] {} {}", tid, title);
     }
     Ok(())
 }
@@ -1520,7 +1711,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             "Usage:\n  \
                rattleproject goal converge SELECTOR [--json] [--strict] [--max-corrective N]\n  \
                rattleproject goal converge SELECTOR --append GOAL_ID --type missing|partial|contradicts|unrequested \\\n    \
-                 --severity critical|high|medium|low --source REF --evidence TEXT --work TITLE --done CRITERIA [--agent WORKER] [--max-corrective N] [--force]"
+                 --severity critical|high|medium|low --source REF --evidence TEXT --work TITLE --done CRITERIA [--round TAG] [--agent WORKER] [--max-corrective N] [--force]"
         );
         return Ok(());
     }
@@ -1536,6 +1727,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     let mut evidence: Option<String> = None;
     let mut work_title: Option<String> = None;
     let mut done_criteria: Option<String> = None;
+    let mut round_tag: Option<String> = None;
     let mut agent: Option<String> = None;
 
     let mut i = 1;
@@ -1544,7 +1736,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             "--json" => { as_json = true; i += 1; }
             "--strict" => { strict = true; i += 1; }
             "--force" => { force = true; i += 1; }
-            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--agent" | "--max-corrective") => {
+            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--round" | "--agent" | "--max-corrective") => {
                 if i + 1 >= args.len() {
                     return Err(format!("Missing value for {}", flag));
                 }
@@ -1557,6 +1749,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
                     "--evidence" => evidence = Some(val),
                     "--work" => work_title = Some(val),
                     "--done" => done_criteria = Some(val),
+                    "--round" => round_tag = Some(val),
                     "--agent" => agent = Some(val),
                     "--max-corrective" => {
                         max_corrective = val.parse::<u64>()
@@ -1586,12 +1779,21 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         let ev_text = evidence.ok_or_else(|| "Supply --evidence TEXT describing what was observed.".to_string())?;
         let wtitle = work_title.ok_or_else(|| "Supply --work TITLE describing the remediation task.".to_string())?;
         let dcrit = done_criteria.ok_or_else(|| "Supply --done CRITERIA describing observable proof.".to_string())?;
+        if let Some(ref tag) = round_tag {
+            if !valid_round_tag(tag) {
+                return Err("Use 1-32 ASCII letters, digits, '-' or '_' for --round TAG.".to_string());
+            }
+        }
 
         let goal_id = graph.resolve_id(goal_prefix)?;
         let goal_node = graph.nodes.get(&goal_id).cloned()
             .ok_or_else(|| "Resolved goal disappeared during replay.".to_string())?;
+        let already_in_round = round_tag
+            .as_deref()
+            .map(|t| has_round_child(&graph, &goal_node, t))
+            .unwrap_or(false);
         let attempts = attempts_for_node(&graph, &goal_node);
-        if !force && rules::corrective_budget_exhausted(attempts, max_corrective) {
+        if !force && !already_in_round && rules::corrective_budget_exhausted(attempts, max_corrective) {
             return Err(format!(
                 "Corrective budget exhausted for {} ({}/{} attempts). Stop looping and escalate to the owner, or re-run with --force.",
                 goal_id, attempts, max_corrective
@@ -1613,7 +1815,10 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             reopened = true;
         }
 
-        let task_title = format!("[{}/{}] {} (source: {})", gtype, sev, wtitle, sref);
+        let task_title = match round_tag.as_deref() {
+            Some(tag) => format!("[{}/{}] {} (source: {}) [round:{}]", gtype, sev, wtitle, sref, tag),
+            None => format!("[{}/{}] {} (source: {})", gtype, sev, wtitle, sref),
+        };
         let task_acc = format!("{} — Gap evidence: {}", dcrit, ev_text);
         let out_c = rt::rt(
             &["--agent", &worker, "--at", &head, "--request", &format!("{}.create", base), "create", &task_title, &task_acc],
@@ -1974,9 +2179,10 @@ pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
                goal constraint SELECTOR TEXT --why TEXT [--kind invariant|one-way-door|scope|constraint] [--supersedes SEQ] [--agent W]\n  \
                goal park SELECTOR ID --disposition superseded|obsolete|wont-do|explicitly-unverified --reason TEXT [--agent W]\n  \
                goal converge SELECTOR [--json] [--strict] [--max-corrective N]\n  \
-               goal converge SELECTOR --append GOAL_ID --type T --severity S --source R --evidence E --work W --done C [--force]\n  \
+               goal converge SELECTOR --append GOAL_ID --type T --severity S --source R --evidence E --work W --done C [--round TAG] [--force]\n  \
                goal add SELECTOR TITLE --criteria TEXT [--priority P] [--reviewer R] [--parent ID] [--agent W]\n  \
-               goal decompose SELECTOR GOAL_ID (--task T --done C | --subgoal T --criteria C)... [--priority P] [--reviewer R] [--agent W]"
+               goal decompose SELECTOR GOAL_ID (--task T --done C | --subgoal T --criteria C | --adopt-task ID)... [--priority P] [--reviewer R] [--agent W]\n  \
+               goal wire SELECTOR GOAL_ID TASK_ID [TASK_ID...] [--agent W]"
         );
         return Ok(());
     }
@@ -1990,6 +2196,7 @@ pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
         "converge" => cmd_goal_converge(root, cfg, &args[1..]),
         "add" => cmd_goal_add(root, cfg, &args[1..]),
         "decompose" => cmd_goal_decompose(root, cfg, &args[1..]),
+        "wire" => cmd_goal_wire(root, cfg, &args[1..]),
         other => Err(format!("Unknown goal subcommand: {}. Run 'rattleproject goal --help'.", other)),
     }
 }

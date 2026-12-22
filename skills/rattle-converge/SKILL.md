@@ -26,7 +26,9 @@ rattleproject goal constraint SELECTOR "Rule that must never be violated." --why
 rattleproject goal add SELECTOR "Goal title" --criteria "Observable proof." --priority high --reviewer independent-verifier
 rattleproject goal decompose SELECTOR GOAL_ID \
   --subgoal "Subgoal 1" --criteria "Proof for subgoal 1." \
-  --task "Concrete leaf task" --done "Check + observed result."
+  --task "Concrete leaf task" --done "Check + observed result." \
+  [--adopt-task EXISTING_TASK_ID]
+rattleproject goal wire SELECTOR GOAL_ID TASK_ID [TASK_ID...]
 ```
 Never execute an undecomposed goal (`undecomposed_goal`) or leave a goal without observable `--criteria` (`missing_criteria` under `--strict`). Keep hierarchies shallow (Goal → Subgoal → Leaf Task).
 
@@ -70,6 +72,7 @@ Spawn a **fresh-context read-only subagent** with ONLY the project path and that
 - **If ANY finding exists:** append each without rewriting history (this automatically reopens a falsely completed goal and sets priority):
   ```sh
   rattleproject goal converge SELECTOR --append GOAL_ID \
+    --round r1 \
     --type missing|partial|contradicts|unrequested \
     --severity critical|high|medium|low \
     --source "REF" --evidence "Observed gap" \

@@ -90,14 +90,14 @@ Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
 | `verify [SELECTOR \| --all]` | Verify one project or every discovered local and linked project (parallel) |
 | `status [--json] [--managed] [--group GROUP]` | Read-only overview of all projects and task counts (parallel) |
 | `next [--json] [--priority high\|normal\|low] [--project SELECTOR] [--all]` | Priority-ranked aggregation of eligible tasks across all managed projects |
-| `brief [SELECTOR] [--json]` | Workspace-wide AI briefing (health, reviews, claims, holds, top eligible, latest decisions) or single-project `rattletassk brief` |
+| `brief [SELECTOR] [--json] [--all-constraints]` | Workspace-wide AI briefing (grouped constraints — compacted above 8 unless `--all-constraints` — health, reviews, claims, holds, top eligible, latest decisions) or single-project brief with untruncated pinned constraints |
 | `blocked [--json] [--project SELECTOR]` | All held or dependency-blocked tasks across projects |
 | `reviews [--json]` | All pending reviews across projects |
 | `find QUERY [--json] [--project SELECTOR]` | Search event text across all managed projects (parallel) |
 | `doctor [--json]` | Check `rattletassk` CLI, config, links, README task IDs, and log integrity |
 | `path SELECTOR` | Print the resolved target directory for a local or linked project |
 | `head SELECTOR` | Verify and print just the 64-char hex head for guarded `rattletassk --at` writes |
-| `goal status\|gaps\|verify\|next\|add\|decompose\|constraint\|park\|converge` | Closed-loop hierarchical goals, first-class non-negotiable constraints (`invariant`/`one-way-door`/`scope`/`constraint`), gap discovery (including strict `missing_criteria` done-oracle enforcement), parked dispositions, bounded corrective breaker (`--max-corrective 3`), Spec Kit-style convergence audit/append, and evidence-gated verification (exit 0 only when verified) |
+| `goal status\|gaps\|verify\|next\|add\|decompose\|wire\|constraint\|park\|converge` | Closed-loop hierarchical goals, first-class non-negotiable constraints (`invariant`/`one-way-door`/`scope`/`constraint`), `goal wire` / `--adopt-task` prerequisite wiring, gap discovery (including strict `missing_criteria` done-oracle enforcement), parked dispositions, round-based bounded corrective breaker (`--round TAG`, `--max-corrective 3`), Spec Kit-style convergence audit/append, and evidence-gated verification (exit 0 only when verified) |
 | `run PROJECT [--] <args...>` | `chdir` + `exec` straight into `rattletassk` for a project (zero I/O wrapping) |
 
 ## Source layout

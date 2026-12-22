@@ -916,6 +916,182 @@ class GoalEngineTests(unittest.TestCase):
         self.assertNotEqual(v_strict_fail.returncode, 0)
         self.assertFalse(json.loads(v_strict_fail.stdout)["verified"])
 
+    def test_corrective_rounds_grouping_and_budget(self):
+        self.assertEqual(
+            self.rp("init", "rounds", "--title", "Rounds Project",
+                    "--purpose", "Verify round-based corrective budget counting.",
+                    "--next", "Initial deliverable.",
+                    "--done", "Deliverable verified.").returncode, 0
+        )
+        proj = self.root / "rounds"
+        w = run_rt(proj, self.env, "worker", "rbot")
+        init_tid = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+        root_id = self.rp("goal", "add", "rounds", "Ship feature",
+                          "--criteria", "All rounds pass review.",
+                          "--reviewer", "peer", "--agent", w).stdout.split()[2]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "r.nd", "needs", root_id, init_tid)
+        self.complete_leaf(proj, w, init_tid, "Ran initial build check.", "Build check exited 0.")
+        self.submit_and_approve(proj, w, "peer", root_id, "Initial pass done.", "Peer approved v1.")
+
+        # Invalid round tag rejected
+        bad_round = self.rp(
+            "goal", "converge", "rounds", "--append", root_id,
+            "--round", "bad round!",
+            "--type", "partial", "--severity", "low",
+            "--source", "r1", "--evidence", "Bad tag test",
+            "--work", "Fix tag", "--done", "Tag fixed", "--agent", w,
+        )
+        self.assertNotEqual(bad_round.returncode, 0)
+        self.assertIn("--round TAG", bad_round.stderr)
+
+        # Round r1 with 3 findings -> counts as ONLY 1 corrective attempt!
+        r1_ids = []
+        for idx in range(3):
+            ap = self.rp(
+                "goal", "converge", "rounds", "--append", root_id,
+                "--round", "r1",
+                "--type", "partial", "--severity", "medium",
+                "--source", f"audit-r1-{idx}", "--evidence", f"Gap {idx} in r1",
+                "--work", f"Fix r1 item {idx}", "--done", f"Item {idx} fixed",
+                "--max-corrective", "2", "--agent", w,
+            )
+            self.assertEqual(ap.returncode, 0, ap.stderr)
+            self.assertIn("[round:r1]", ap.stdout)
+            r1_ids.append(ap.stdout.split()[3])
+
+        # Under --max-corrective 2, r1 (3 findings) MUST NOT trigger budget_exhausted!
+        gaps_r1 = json.loads(self.rp("goal", "gaps", "rounds", "--max-corrective", "2", "--json").stdout)["projects"][0]["gaps"]
+        self.assertFalse(any(g["kind"] == "budget_exhausted" for g in gaps_r1))
+
+        # Round r2 with 2 findings -> both succeed (2nd finding shares r2 so still 2/2)
+        for idx in range(2):
+            ap = self.rp(
+                "goal", "converge", "rounds", "--append", root_id,
+                "--round", "r2",
+                "--type", "partial", "--severity", "low",
+                "--source", f"audit-r2-{idx}", "--evidence", f"Gap {idx} in r2",
+                "--work", f"Fix r2 item {idx}", "--done", f"Item {idx} fixed",
+                "--max-corrective", "2", "--agent", w,
+            )
+            self.assertEqual(ap.returncode, 0, ap.stderr)
+
+        # Round r3 blocked without --force, verify reports escalate=True
+        r3_blk = self.rp(
+            "goal", "converge", "rounds", "--append", root_id,
+            "--round", "r3",
+            "--type", "missing", "--severity", "high",
+            "--source", "audit-r3", "--evidence", "Still missing",
+            "--work", "Fix r3", "--done", "Fixed r3",
+            "--max-corrective", "2", "--agent", w,
+        )
+        self.assertNotEqual(r3_blk.returncode, 0)
+        self.assertIn("budget exhausted", r3_blk.stderr)
+        v_esc = self.rp("goal", "verify", "rounds", "--max-corrective", "2", "--json")
+        self.assertNotEqual(v_esc.returncode, 0)
+        self.assertTrue(json.loads(v_esc.stdout)["escalate"])
+
+        # --force allows round r3
+        r3_ok = self.rp(
+            "goal", "converge", "rounds", "--append", root_id,
+            "--round", "r3",
+            "--type", "missing", "--severity", "high",
+            "--source", "audit-r3", "--evidence", "Owner authorized r3",
+            "--work", "Fix r3", "--done", "Fixed r3",
+            "--max-corrective", "2", "--force", "--agent", w,
+        )
+        self.assertEqual(r3_ok.returncode, 0, r3_ok.stderr)
+
+    def test_goal_wire_and_decompose_adopt_task(self):
+        self.assertEqual(
+            self.rp("init", "wiring", "--title", "Wiring Project",
+                    "--purpose", "Verify goal wire and decompose --adopt-task.",
+                    "--next", "Pre-existing task zero.",
+                    "--done", "Task zero finished.").returncode, 0
+        )
+        proj = self.root / "wiring"
+        w = run_rt(proj, self.env, "worker", "wbot")
+        t0 = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        t1 = json.loads(run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "w.c1",
+                               "create", "Pre-existing task one", "Task one done."))["task"]
+
+        g1 = self.rp("goal", "add", "wiring", "Goal One", "--criteria", "Task zero complete.",
+                     "--reviewer", "peer", "--agent", w).stdout.split()[2]
+
+        # Self-wiring rejected
+        self_w = self.rp("goal", "wire", "wiring", g1[:8], g1[:8], "--agent", w)
+        self.assertNotEqual(self_w.returncode, 0)
+        self.assertIn("itself", self_w.stderr)
+
+        # Wire t0 by prefix; re-wiring reports already wired (idempotent)
+        w1 = self.rp("goal", "wire", "wiring", g1[:8], t0[:8], "--agent", w)
+        self.assertEqual(w1.returncode, 0, w1.stderr)
+        self.assertIn("Wired 1 prerequisite", w1.stdout)
+        w2 = self.rp("goal", "wire", "wiring", g1[:8], t0[:8], "--agent", w)
+        self.assertEqual(w2.returncode, 0, w2.stderr)
+        self.assertIn("already wired", w2.stdout)
+
+        # Second goal uses decompose --adopt-task together with --task
+        g2 = self.rp("goal", "add", "wiring", "Goal Two", "--criteria", "Task one and new leaf done.",
+                     "--reviewer", "peer", "--agent", w).stdout.split()[2]
+        dec = self.rp("goal", "decompose", "wiring", g2[:8],
+                      "--adopt-task", t1[:8],
+                      "--task", "Brand new leaf", "--done", "New leaf verified.",
+                      "--agent", w)
+        self.assertEqual(dec.returncode, 0, dec.stderr)
+        self.assertIn("1 created, 1 wired", dec.stdout)
+        self.assertIn("[wired]", dec.stdout)
+
+        gaps = json.loads(self.rp("goal", "gaps", "wiring", "--json").stdout)["projects"][0]["gaps"]
+        self.assertFalse(any(g["kind"] == "orphan_task" for g in gaps))
+
+    def test_single_project_brief_constraints_and_workspace_brief_compaction(self):
+        for pname in ("proj-a", "proj-b"):
+            self.assertEqual(
+                self.rp("init", pname, "--title", pname,
+                        "--purpose", f"Test brief constraints for {pname}.",
+                        "--next", "Initial task.",
+                        "--done", "Task verified.").returncode, 0
+            )
+            pdir = self.root / pname
+            w = run_rt(pdir, self.env, "worker", "bbot")
+            # Record 5 early invariants + 5 later plain decisions (10 > rattletassk brief's 6-decision cap)
+            for idx in range(5):
+                rc = self.rp("goal", "constraint", pname, f"{pname} invariant {idx}",
+                             "--why", "Critical rule.", "--kind", "invariant", "--agent", w)
+                self.assertEqual(rc.returncode, 0, rc.stderr)
+            for idx in range(5):
+                h = run_rt(pdir, self.env, "verify").split()[2]
+                run_rt(pdir, self.env, "--agent", w, "--at", h, "--request", f"{pname}.pad.{idx}",
+                       "decision", f"{pname} minor note {idx}", "Non-critical note.")
+
+        # Single-project brief (text & JSON) pins ALL 5 early invariants (survives >6 cap)
+        b1_txt = self.rp("brief", "proj-a").stdout
+        self.assertIn("Non-negotiable constraints (CRITICAL if violated)", b1_txt)
+        for idx in range(5):
+            self.assertIn(f"proj-a invariant {idx}", b1_txt)
+        b1_j = json.loads(self.rp("brief", "proj-a", "--json").stdout)
+        self.assertEqual(b1_j["project"], "proj-a")
+        self.assertEqual(len(b1_j["constraints"]), 5)
+        self.assertTrue(all(c["critical"] for c in b1_j["constraints"]))
+
+        # Workspace brief (text) groups by project and compacts (>8 total -> 2 per project + '+3 more')
+        bw_txt = self.rp("brief").stdout
+        self.assertIn("Non-negotiable constraints (CRITICAL if violated) (10)", bw_txt)
+        self.assertIn("proj-a (5)", bw_txt)
+        self.assertIn("proj-b (5)", bw_txt)
+        self.assertIn("... +3 more", bw_txt)
+        self.assertNotIn("proj-a invariant 4", bw_txt)
+
+        # --all-constraints shows all 10 in text mode; --json always returns all 10
+        bw_all = self.rp("brief", "--all-constraints").stdout
+        for pname in ("proj-a", "proj-b"):
+            for idx in range(5):
+                self.assertIn(f"{pname} invariant {idx}", bw_all)
+        bw_j = json.loads(self.rp("brief", "--json").stdout)
+        self.assertEqual(len(bw_j["constraints"]), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
