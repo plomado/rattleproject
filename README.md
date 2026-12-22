@@ -97,11 +97,13 @@ Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
 | `doctor [--json]` | Check `rattletassk` CLI, config, links, README task IDs, and log integrity |
 | `path SELECTOR` | Print the resolved target directory for a local or linked project |
 | `head SELECTOR` | Verify and print just the 64-char hex head for guarded `rattletassk --at` writes |
+| `goal status\|gaps\|verify\|next\|add\|decompose\|converge` | Closed-loop hierarchical goals, gap discovery, Spec Kit-style convergence audit/append, and evidence-gated verification (exit 0 only when verified) |
 | `run PROJECT [--] <args...>` | `chdir` + `exec` straight into `rattletassk` for a project (zero I/O wrapping) |
 
 ## Source layout
 
-- `src/rules.rt` — `#![dialect(Rattle)]` proved `#[total]` contracts (link/adopt guards, leap-year calendar validation, priority/action ranking)
+- `src/rules.rt` — `#![dialect(Rattle)]` proved `#[total]` contracts (link/adopt guards, leap-year calendar validation, priority/action ranking, goal verification, convergence classification)
+- `src/goal.rt` — Closed-loop Goal → Subgoal → Task DAG replay, gap discovery, convergence telemetry, and `goal add`/`decompose` composers
 - `src/json.rt` — Zero-dependency strict JSON parser & pretty serializer
 - `src/config.rt` — Config, link resolution, parent-dir discovery, safe paths, selectors
 - `src/render.rt` — Fence-aware README template rendering & task-ID validation

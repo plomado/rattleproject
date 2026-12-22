@@ -84,3 +84,35 @@ pub fn action_rank(is_review: bool, is_resume: bool) -> u8
 {
     if is_review { 0 } else if is_resume { 1 } else { 2 }
 }
+
+#[total]
+pub fn goal_verified(goal_count: u64, done_goals: u64, gap_count: u64) -> bool
+    ensures { result ≡ true ↔ (goal_count > 0 × done_goals ≡ goal_count × gap_count ≡ 0) }
+{
+    if goal_count == 0 {
+        false
+    } else if done_goals != goal_count {
+        false
+    } else {
+        gap_count == 0
+    }
+}
+
+#[total]
+pub fn convergence_code(converged: bool, stalled: bool, churn_exceeds_done: bool, net_shrinking: bool) -> u8
+    ensures { converged ≡ true → result ≡ 0 }
+    ensures { (converged ≡ false × stalled ≡ true) → result ≡ 1 }
+    ensures { result ≤ 4 }
+{
+    if converged {
+        0
+    } else if stalled {
+        1
+    } else if churn_exceeds_done {
+        2
+    } else if net_shrinking {
+        3
+    } else {
+        4
+    }
+}

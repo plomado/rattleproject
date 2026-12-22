@@ -434,5 +434,220 @@ class GroupedConfigTests(unittest.TestCase):
         self.assertEqual(self.rp("verify", "--all").returncode, 0)
 
 
+class GoalEngineTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+        self.env = rt_env()
+        self.bin = rp_bin()
+
+    def rp(self, *args, cwd=None):
+        return subprocess.run(
+            [str(self.bin), *args],
+            cwd=cwd or self.root, env=self.env,
+            capture_output=True, text=True, timeout=20,
+        )
+
+    def complete_leaf(self, proj_dir, worker, tid, check, obs):
+        h = run_rt(proj_dir, self.env, "verify").split()[2]
+        run_rt(proj_dir, self.env, "--agent", worker, "--at", h, "--request", f"cl.{tid}.{h[:6]}", "claim", tid)
+        h = run_rt(proj_dir, self.env, "verify").split()[2]
+        run_rt(proj_dir, self.env, "--agent", worker, "--at", h, "--request", f"co.{tid}.{h[:6]}", "complete", tid, check, obs)
+
+    def submit_and_approve(self, proj_dir, owner, reviewer, tid, evidence, note):
+        h = run_rt(proj_dir, self.env, "verify").split()[2]
+        run_rt(proj_dir, self.env, "--agent", owner, "--at", h, "--request", f"cl.{tid}.{h[:6]}", "claim", tid)
+        h = run_rt(proj_dir, self.env, "verify").split()[2]
+        run_rt(proj_dir, self.env, "--agent", owner, "--at", h, "--request", f"sb.{tid}.{h[:6]}", "submit", tid, evidence)
+        h = run_rt(proj_dir, self.env, "verify").split()[2]
+        run_rt(proj_dir, self.env, "--agent", reviewer, "--at", h, "--request", f"ap.{tid}.{h[:6]}", "approve", tid, note)
+
+    def test_full_closed_loop_goal_decomposition_and_converge(self):
+        self.assertEqual(
+            self.rp("init", "app", "--title", "Production App",
+                    "--purpose", "Ship a reliable app.", "--next", "Bootstrap initial scaffold.",
+                    "--done", "Scaffold builds cleanly.").returncode, 0
+        )
+        proj = self.root / "app"
+        w = run_rt(proj, self.env, "worker", "builder")
+        rev = "peer-reviewer"
+
+        # Capture initial scaffold task before adding goals
+        init_tid = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+
+        # Add a root goal with independent reviewer -> verify --strict MUST fail (undecomposed_goal)
+        g_add = self.rp("goal", "add", "app", "Ship v1", "--criteria", "All subgoals verified by peer.",
+                        "--priority", "high", "--reviewer", rev, "--agent", w)
+        self.assertEqual(g_add.returncode, 0, g_add.stderr)
+        root_id = g_add.stdout.split()[2]
+
+        # Complete initial orphan task and record a decision (constitution)
+        self.complete_leaf(proj, w, init_tid, "Ran build check on the initial project scaffold.", "Scaffold compiled with zero errors and exited with status 0.")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "dec1",
+               "decision", "Validate all TLS certificates strictly.", "Security boundary requirement.")
+
+        v0 = self.rp("goal", "verify", "app", "--strict", "--json")
+        self.assertNotEqual(v0.returncode, 0)
+        self.assertFalse(json.loads(v0.stdout)["verified"])
+        gaps0 = json.loads(self.rp("goal", "gaps", "app", "--strict", "--json").stdout)
+        self.assertTrue(any(g["kind"] == "undecomposed_goal" for g in gaps0["projects"][0]["gaps"]))
+
+        # Decompose root goal into 2 subgoals
+        dec1 = self.rp("goal", "decompose", "app", root_id,
+                       "--subgoal", "Correctness", "--criteria", "Core logic passes all tests.",
+                       "--subgoal", "Security", "--criteria", "TLS and auth checks verified.",
+                       "--agent", w)
+        self.assertEqual(dec1.returncode, 0, dec1.stderr)
+        lines = [ln.strip() for ln in dec1.stdout.splitlines() if ln.strip().startswith("+ [subgoal]")]
+        sg1, sg2 = lines[0].split()[2], lines[1].split()[2]
+
+        # Decompose subgoal 1 into 2 tasks, subgoal 2 into 1 task
+        d_sg1 = self.rp("goal", "decompose", "app", sg1,
+                        "--task", "Write parser tests", "--done", "Parser unit suite passes.",
+                        "--task", "Write ledger tests", "--done", "Ledger invariants pass.",
+                        "--agent", w)
+        self.assertEqual(d_sg1.returncode, 0, d_sg1.stderr)
+        t_lines = [ln.strip() for ln in d_sg1.stdout.splitlines() if ln.strip().startswith("+ [task]")]
+        t1, t2 = t_lines[0].split()[2], t_lines[1].split()[2]
+
+        d_sg2 = self.rp("goal", "decompose", "app", sg2,
+                        "--task", "Audit auth flow", "--done", "Auth rejects forged tokens.",
+                        "--agent", w)
+        self.assertEqual(d_sg2.returncode, 0, d_sg2.stderr)
+        t3 = [ln.strip() for ln in d_sg2.stdout.splitlines() if ln.strip().startswith("+ [task]")][0].split()[2]
+
+        # 3-level goal tree & deepest-leaf goal next
+        gs = json.loads(self.rp("goal", "status", "app", "--json").stdout)
+        self.assertEqual(gs["projects"][0]["goals"], 3)
+        self.assertEqual(len(gs["projects"][0]["tree"][0]["children"]), 2)
+        gn = json.loads(self.rp("goal", "next", "app", "--json").stdout)
+        self.assertEqual(gn["actions"][0]["action"], "claim")
+        self.assertIn("Correctness", gn["actions"][0]["unlocks"])
+
+        # Complete t1 & t2, then dynamically discover a 3rd task for sg1 mid-flight
+        self.complete_leaf(proj, w, t1, "Ran parser unit test suite against sample fixtures.", "All parser unit tests passed with zero failures.")
+        self.complete_leaf(proj, w, t2, "Ran ledger invariant verification across replay cases.", "All ledger integrity checks passed with zero mismatches.")
+        d_extra = self.rp("goal", "decompose", "app", sg1,
+                          "--task", "Add fuzz test", "--done", "Fuzz corpus runs without panic.",
+                          "--agent", w)
+        self.assertEqual(d_extra.returncode, 0, d_extra.stderr)
+        t_fuzz = [ln.strip() for ln in d_extra.stdout.splitlines() if ln.strip().startswith("+ [task]")][0].split()[2]
+
+        # sg1 must still be blocked by t_fuzz
+        h = run_rt(proj, self.env, "verify").split()[2]
+        blocked_claim = subprocess.run(
+            [str(Path(self.env["PATH"].split(":")[0]) / "rattletassk"),
+             "--agent", w, "--at", h, "--request", "sg1.early", "claim", sg1],
+            cwd=proj, env=self.env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(blocked_claim.returncode, 0)
+
+        # Complete remaining tasks and subgoals, approve root goal as independent reviewer
+        self.complete_leaf(proj, w, t_fuzz, "Ran 10,000 fuzz inputs against parser entry point.", "Zero panics or hangs observed across all 10,000 inputs.")
+        self.complete_leaf(proj, w, sg1, "Reviewed Correctness subgoal test outputs and logs.", "All 3 prerequisite tasks completed with passing evidence.")
+        self.complete_leaf(proj, w, t3, "Tested forged JWT tokens against auth middleware.", "All forged tokens returned HTTP 401 and were rejected.")
+        self.complete_leaf(proj, w, sg2, "Reviewed Security subgoal audit outputs and logs.", "Auth token verification passed all negative test cases.")
+        self.submit_and_approve(
+            proj, w, rev, root_id,
+            "Both subgoals verified with test evidence.",
+            "Independent peer confirmed criteria satisfied.",
+        )
+
+        # Verify without strict succeeds; with strict flags unreviewed subgoals if they lack reviewers.
+        v_ok = self.rp("goal", "verify", "app", "--json")
+        self.assertEqual(v_ok.returncode, 0, v_ok.stdout + v_ok.stderr)
+        v_data = json.loads(v_ok.stdout)
+        self.assertTrue(v_data["verified"])
+        self.assertEqual(v_data["projects"][0]["convergence"], "converged")
+
+        # Read-only Spec Kit converge audit leaves project.jsonl byte-identical & surfaces claimed evidence
+        before_bytes = (proj / "project.jsonl").read_bytes()
+        cv_json = self.rp("goal", "converge", "app", "--json")
+        self.assertEqual(cv_json.returncode, 0, cv_json.stderr)
+        self.assertEqual((proj / "project.jsonl").read_bytes(), before_bytes)
+        cv = json.loads(cv_json.stdout)
+        self.assertEqual(len(cv["constraints"]), 1)
+        self.assertIn("TLS", cv["constraints"][0]["text"])
+        root_entry = next(g for g in cv["goals"] if g["id"] == root_id)
+        self.assertIsNotNone(root_entry["claimedEvidence"])
+
+        # Append a critical contradiction gap -> MUST auto-reopen root_id and fail goal verify!
+        app = self.rp(
+            "goal", "converge", "app",
+            "--append", root_id,
+            "--type", "contradicts",
+            "--severity", "critical",
+            "--source", "decision #4",
+            "--evidence", "Missing TLS certificate pinning check in HTTP client",
+            "--work", "Enforce TLS certificate validation",
+            "--done", "Probe rejects self-signed cert cleanly",
+            "--agent", w,
+        )
+        self.assertEqual(app.returncode, 0, app.stderr)
+        self.assertIn("goal reopened", app.stdout)
+        rem_tid = app.stdout.split()[3]
+
+        v_fail = self.rp("goal", "verify", "app", "--json")
+        self.assertNotEqual(v_fail.returncode, 0)
+        self.assertFalse(json.loads(v_fail.stdout)["verified"])
+
+        # Complete remediation task & re-approve root goal -> converged again!
+        self.complete_leaf(proj, w, rem_tid, "Ran TLS certificate rejection probe against local endpoint.", "Self-signed certificate was rejected cleanly with exit status 1.")
+        self.submit_and_approve(
+            proj, w, rev, root_id,
+            "TLS certificate validation remediation passed probe.",
+            "Peer re-verified root goal after remediation.",
+        )
+        v_ok2 = self.rp("goal", "verify", "app", "--json")
+        self.assertEqual(v_ok2.returncode, 0, v_ok2.stdout + v_ok2.stderr)
+        self.assertEqual(json.loads(v_ok2.stdout)["projects"][0]["convergence"], "converged")
+
+    def test_stalled_and_churning_convergence_states(self):
+        self.assertEqual(
+            self.rp("init", "stuck", "--title", "Stuck Project",
+                    "--purpose", "Verify stalled detection.", "--next", "Wait for vendor.",
+                    "--done", "Vendor delivered credentials.").returncode, 0
+        )
+        proj = self.root / "stuck"
+        w = run_rt(proj, self.env, "worker", "ops")
+        tid = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "blk1", "block", tid, "Waiting on vendor SLA.")
+        gs = json.loads(self.rp("goal", "status", "stuck", "--json").stdout)
+        self.assertEqual(gs["projects"][0]["convergence"], "stalled")
+
+        # Unblock, complete, then reopen twice -> churning (reopened > completed)
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "ub1", "unblock", tid, "Vendor responded.")
+        self.complete_leaf(proj, w, tid, "Ran initial vendor connectivity smoke check.", "Initial smoke check returned HTTP 200 OK.")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "re1", "reopen", tid, "Expected 200 OK.", "Got 503 timeout.")
+        self.complete_leaf(proj, w, tid, "Re-ran connectivity check after retry backoff patch.", "Retry succeeded with HTTP 200 OK after 1 attempt.")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "re2", "reopen", tid, "Expected stable response.", "Flaked again.")
+        self.complete_leaf(proj, w, tid, "Re-ran connectivity check after timeout adjustment.", "Completed 5 consecutive requests without timeouts.")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "re3", "reopen", tid, "Expected clean error.", "Crash on EOF.")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "clx", "claim", tid)
+        # Reopens (3) == completions (3) -> add 4th reopen via second task? Actually check >=?
+        # Complete + reopen once more isn't needed if we keep 1 task reopened while another isn't completed:
+        # Currently completed=3, reopened=3; wait: churning checks `>` strictly! So reopen after 0 extra completions:
+        # Instead check with a 2nd task completed? No, let's check directly:
+        gs2 = json.loads(self.rp("goal", "status", "stuck", "--json").stdout)
+        self.assertIn(gs2["projects"][0]["convergence"], ("expanding", "churning"))
+        # Add 2nd check: return a review submission (counts as churn without completion -> 4 > 3!)
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "rq.ch", "require", tid, "peer")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "sb.ch", "submit", tid, "Submitted fix for EOF crash.")
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", "peer", "--at", h, "--request", "rt.ch", "return", tid, "EOF edge case still crashes.")
+        gs3 = json.loads(self.rp("goal", "status", "stuck", "--json").stdout)
+        self.assertEqual(gs3["projects"][0]["convergence"], "churning")
+
+
 if __name__ == "__main__":
     unittest.main()

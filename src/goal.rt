@@ -1,0 +1,1486 @@
+#![dialect(Rust)]
+// Closed-loop hierarchical goal decomposition, gap discovery, convergence telemetry,
+// and evidence-gated verification layered one-way on top of rattletassk.
+
+use crate::config::{self, Config, ProjectEntry};
+use crate::json::{self, Value};
+use crate::rt;
+use crate::rules;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+struct Node {
+    id: String,
+    title: String,
+    acceptance: String,
+    milestone: bool,
+    done: bool,
+    owner: String,
+    reviewer: String,
+    submitted: u64,
+    submission: String,
+    priority: String,
+    hold: String,
+    handoff: String,
+    needs: Vec<String>,
+    invalidated_by: u64,
+    created: u64,
+    last: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Gap {
+    kind: String,
+    task: String,
+    parent: String,
+    detail: String,
+}
+
+#[derive(Clone, Debug)]
+struct GoalAction {
+    action: String,
+    task: String,
+    title: String,
+    priority: String,
+    root_goal: String,
+    root_title: String,
+    unlocks: String,
+    handoff: String,
+}
+
+#[derive(Clone, Debug)]
+struct ProjectGraph {
+    head: String,
+    project_goal: String,
+    total_events: u64,
+    nodes: BTreeMap<String, Node>,
+    created_count: u64,
+    completed_count: u64,
+    reopened_count: u64,
+    returned_count: u64,
+    recent_created: u64,
+    recent_completed: u64,
+    recent_reopened: u64,
+    recent_returned: u64,
+    decisions: Vec<(u64, String)>,
+    completed_evidence: BTreeMap<String, String>,
+}
+
+impl ProjectGraph {
+    fn is_waiting(&self, n: &Node) -> bool {
+        if !n.hold.is_empty() {
+            return true;
+        }
+        n.needs.iter().any(|dep| self.nodes.get(dep).map(|d| !d.done).unwrap_or(true))
+    }
+
+    fn status(&self, n: &Node) -> &'static str {
+        if n.done {
+            "done"
+        } else if self.is_waiting(n) {
+            "blocked"
+        } else if n.submitted != 0 {
+            "review"
+        } else if n.owner.is_empty() {
+            "open"
+        } else {
+            "claimed"
+        }
+    }
+
+    fn reaches(&self, from: &str, target: &str) -> bool {
+        let mut stack = vec![from.to_string()];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == target {
+                return true;
+            }
+            if seen.insert(cur.clone()) {
+                if let Some(node) = self.nodes.get(&cur) {
+                    for dep in &node.needs {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn reopen_dependents(&mut self, task_id: &str, seq: u64) {
+        let mut affected = Vec::new();
+        for (id, n) in &self.nodes {
+            if !n.needs.is_empty() && id != task_id && self.reaches(id, task_id) {
+                affected.push(id.clone());
+            }
+        }
+        for id in affected {
+            if let Some(n) = self.nodes.get_mut(&id) {
+                n.done = false;
+                n.submitted = 0;
+                n.submission.clear();
+                n.last = seq;
+                n.invalidated_by = seq;
+            }
+        }
+    }
+
+    fn root_goals(&self) -> Vec<&Node> {
+        let mut required_by_milestone = BTreeSet::new();
+        for n in self.nodes.values() {
+            if n.milestone {
+                for dep in &n.needs {
+                    if self.nodes.get(dep).map(|d| d.milestone).unwrap_or(false) {
+                        required_by_milestone.insert(dep.as_str());
+                    }
+                }
+            }
+        }
+        let mut roots: Vec<&Node> = self
+            .nodes
+            .values()
+            .filter(|n| n.milestone && !required_by_milestone.contains(n.id.as_str()))
+            .collect();
+        roots.sort_by_key(|n| (prio_ord(&n.priority), n.created));
+        roots
+    }
+
+    fn milestone_counts(&self) -> (u64, u64) {
+        let total = self.nodes.values().filter(|n| n.milestone).count() as u64;
+        let done = self.nodes.values().filter(|n| n.milestone && n.done).count() as u64;
+        (total, done)
+    }
+
+    fn reachable_from_milestones(&self) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<String> = self
+            .nodes
+            .values()
+            .filter(|n| n.milestone)
+            .map(|n| n.id.clone())
+            .collect();
+        while let Some(cur) = stack.pop() {
+            if seen.insert(cur.clone()) {
+                if let Some(node) = self.nodes.get(&cur) {
+                    for dep in &node.needs {
+                        stack.push(dep.clone());
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    fn resolve_id(&self, prefix: &str) -> Result<String, String> {
+        if prefix.len() < 3 {
+            return Err("Give at least 3 task/goal ID characters.".to_string());
+        }
+        let matches: Vec<&str> = self
+            .nodes
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .map(|k| k.as_str())
+            .collect();
+        if matches.is_empty() {
+            return Err(format!("Unknown task or goal ID prefix '{}'.", prefix));
+        }
+        if matches.len() > 1 {
+            return Err(format!("Ambiguous task or goal ID prefix '{}'.", prefix));
+        }
+        Ok(matches[0].to_string())
+    }
+}
+
+fn prio_ord(p: &str) -> u8 {
+    rules::priority_rank(p == "high", p == "low")
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
+}
+
+fn split_title_acceptance(text: &str) -> (String, String) {
+    if let Some((t, a)) = text.split_once("\nAcceptance: ") {
+        (first_line(t).to_string(), a.trim().to_string())
+    } else {
+        (first_line(text).to_string(), String::new())
+    }
+}
+
+fn json_str<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or("")
+}
+
+fn json_u64(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64
+}
+
+fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
+    let raw = rt::rt(&["read"], Some(target_dir))?;
+    let mut g = ProjectGraph {
+        head: "root".to_string(),
+        project_goal: String::new(),
+        total_events: 0,
+        nodes: BTreeMap::new(),
+        created_count: 0,
+        completed_count: 0,
+        reopened_count: 0,
+        returned_count: 0,
+        recent_created: 0,
+        recent_completed: 0,
+        recent_reopened: 0,
+        recent_returned: 0,
+        decisions: Vec::new(),
+        completed_evidence: BTreeMap::new(),
+    };
+    let mut lifecycle: Vec<&'static str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev = json::parse(trimmed)
+            .map_err(|e| format!("Invalid JSONL event from rattletassk read: {}", e))?;
+        let seq = json_u64(&ev, "seq");
+        let op = json_str(&ev, "event");
+        let by = json_str(&ev, "by");
+        let task = json_str(&ev, "task");
+        let text = json_str(&ev, "text");
+        let id = json_str(&ev, "id");
+        g.total_events = seq;
+        g.head = id.to_string();
+
+        match op {
+            "goal" => {
+                g.project_goal = first_line(text).to_string();
+            }
+            "decision" => {
+                g.decisions.push((seq, text.to_string()));
+            }
+            "create" | "milestone" => {
+                let (title, acceptance) = split_title_acceptance(text);
+                g.nodes.insert(
+                    task.to_string(),
+                    Node {
+                        id: task.to_string(),
+                        title,
+                        acceptance,
+                        milestone: op == "milestone",
+                        done: false,
+                        owner: String::new(),
+                        reviewer: String::new(),
+                        submitted: 0,
+                        submission: String::new(),
+                        priority: "normal".to_string(),
+                        hold: String::new(),
+                        handoff: String::new(),
+                        needs: Vec::new(),
+                        invalidated_by: 0,
+                        created: seq,
+                        last: seq,
+                    },
+                );
+                g.created_count += 1;
+                lifecycle.push("create");
+            }
+            "needs" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    if !n.needs.iter().any(|x| x == text) {
+                        n.needs.push(text.to_string());
+                    }
+                    n.last = seq;
+                }
+            }
+            "unneed" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.needs.retain(|x| x != text);
+                    n.last = seq;
+                }
+            }
+            "priority" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.priority = text.to_string();
+                    n.last = seq;
+                }
+            }
+            "block" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.hold = first_line(text).to_string();
+                    n.last = seq;
+                }
+            }
+            "unblock" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.hold.clear();
+                    n.last = seq;
+                }
+            }
+            "handoff" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.handoff = format!("#{} {}  {}", seq, by, first_line(text));
+                    n.owner.clear();
+                    n.last = seq;
+                }
+            }
+            "require" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.reviewer = text.to_string();
+                    n.last = seq;
+                }
+            }
+            "submit" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.submission = first_line(text).to_string();
+                    n.submitted = seq;
+                    n.last = seq;
+                }
+            }
+            "approve" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.submitted = 0;
+                    n.submission.clear();
+                    n.done = true;
+                    n.owner.clear();
+                    n.handoff.clear();
+                    n.invalidated_by = 0;
+                    n.last = seq;
+                }
+                g.completed_evidence.insert(task.to_string(), text.to_string());
+                g.completed_count += 1;
+                lifecycle.push("complete");
+            }
+            "return" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.submitted = 0;
+                    n.submission.clear();
+                    n.last = seq;
+                }
+                g.returned_count += 1;
+                lifecycle.push("return");
+            }
+            "claim" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.owner = by.to_string();
+                    n.last = seq;
+                }
+            }
+            "release" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.owner.clear();
+                    n.last = seq;
+                }
+            }
+            "complete" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.done = true;
+                    n.owner.clear();
+                    n.handoff.clear();
+                    n.invalidated_by = 0;
+                    n.last = seq;
+                }
+                g.completed_evidence.insert(task.to_string(), text.to_string());
+                g.completed_count += 1;
+                lifecycle.push("complete");
+            }
+            "reopen" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.done = false;
+                    n.last = seq;
+                }
+                g.reopened_count += 1;
+                lifecycle.push("reopen");
+                g.reopen_dependents(task, seq);
+            }
+            "update" => {
+                if let Some(n) = g.nodes.get_mut(task) {
+                    n.last = seq;
+                }
+            }
+            _ => {}
+        }
+    }
+    let start = lifecycle.len().saturating_sub(10);
+    for &kind in &lifecycle[start..] {
+        match kind {
+            "create" => g.recent_created += 1,
+            "complete" => g.recent_completed += 1,
+            "reopen" => g.recent_reopened += 1,
+            "return" => g.recent_returned += 1,
+            _ => {}
+        }
+    }
+    Ok(g)
+}
+
+fn discover_gaps(g: &ProjectGraph, strict: bool) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    let (goal_count, _) = g.milestone_counts();
+    let unfinished_any = g.nodes.values().any(|n| !n.done);
+    if goal_count == 0 && (unfinished_any || g.nodes.is_empty()) {
+        gaps.push(Gap {
+            kind: "no_goal".to_string(),
+            task: String::new(),
+            parent: String::new(),
+            detail: "No goal/milestone recorded to anchor completion criteria.".to_string(),
+        });
+    }
+    let reachable = g.reachable_from_milestones();
+    let mut nodes: Vec<&Node> = g.nodes.values().collect();
+    nodes.sort_by_key(|n| (prio_ord(&n.priority), n.created));
+
+    for n in &nodes {
+        if n.done {
+            continue;
+        }
+        if n.invalidated_by != 0 {
+            gaps.push(Gap {
+                kind: "invalidated".to_string(),
+                task: n.id.clone(),
+                parent: String::new(),
+                detail: format!("Evidence invalidated when prerequisite reopened at #{}.", n.invalidated_by),
+            });
+        }
+        if !n.hold.is_empty() {
+            gaps.push(Gap {
+                kind: "held".to_string(),
+                task: n.id.clone(),
+                parent: String::new(),
+                detail: n.hold.clone(),
+            });
+        }
+        if n.milestone {
+            if n.needs.is_empty() {
+                gaps.push(Gap {
+                    kind: "undecomposed_goal".to_string(),
+                    task: n.id.clone(),
+                    parent: String::new(),
+                    detail: format!("Goal '{}' has no subgoals or tasks attached via needs.", n.title),
+                });
+            }
+            if n.submitted != 0 {
+                gaps.push(Gap {
+                    kind: "unverified_goal".to_string(),
+                    task: n.id.clone(),
+                    parent: String::new(),
+                    detail: format!("Goal '{}' awaiting reviewer '{}' approval.", n.title, n.reviewer),
+                });
+            } else if strict && n.reviewer.is_empty() {
+                gaps.push(Gap {
+                    kind: "unverified_goal".to_string(),
+                    task: n.id.clone(),
+                    parent: String::new(),
+                    detail: format!("Goal '{}' has no independent reviewer assigned (--strict).", n.title),
+                });
+            }
+            for dep in &n.needs {
+                if let Some(child) = g.nodes.get(dep) {
+                    if !child.done && child.hold.is_empty() {
+                        gaps.push(Gap {
+                            kind: "unmet_prereq".to_string(),
+                            task: child.id.clone(),
+                            parent: n.id.clone(),
+                            detail: format!(
+                                "Unfinished prerequisite '{}' ({}) blocks goal '{}'.",
+                                child.title, g.status(child), n.title
+                            ),
+                        });
+                    }
+                }
+            }
+        } else if goal_count > 0 && !reachable.contains(&n.id) {
+            gaps.push(Gap {
+                kind: "orphan_task".to_string(),
+                task: n.id.clone(),
+                parent: String::new(),
+                detail: format!("Task '{}' is not linked to any goal/milestone.", n.title),
+            });
+        }
+    }
+    gaps
+}
+
+fn convergence_label(g: &ProjectGraph, gaps: &[Gap]) -> &'static str {
+    let (goal_count, done_goals) = g.milestone_counts();
+    let converged = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
+    let unfinished_exists = g.nodes.values().any(|n| !n.done);
+    let actionable_exists = g
+        .nodes
+        .values()
+        .any(|n| !n.done && matches!(g.status(n), "open" | "claimed"));
+    let stalled = unfinished_exists && !actionable_exists;
+    let churn_total = g.recent_reopened + g.recent_returned;
+    let churn_exceeds_done = (churn_total > g.recent_completed && churn_total > 0)
+        || (g.reopened_count + g.returned_count > g.completed_count && g.reopened_count + g.returned_count > 0);
+    let net_shrinking = g.recent_completed >= (g.recent_created + g.recent_reopened) && g.recent_completed > 0;
+    match rules::convergence_code(converged, stalled, churn_exceeds_done, net_shrinking) {
+        0 => "converged",
+        1 => "stalled",
+        2 => "churning",
+        3 => "converging",
+        _ => "expanding",
+    }
+}
+
+fn deepest_action(
+    g: &ProjectGraph,
+    node: &Node,
+    root: &Node,
+    parent_title: &str,
+    visited: &mut BTreeSet<String>,
+) -> Option<GoalAction> {
+    if node.done || !visited.insert(node.id.clone()) {
+        return None;
+    }
+    if node.milestone && node.needs.is_empty() {
+        return Some(GoalAction {
+            action: "decompose".to_string(),
+            task: node.id.clone(),
+            title: node.title.clone(),
+            priority: node.priority.clone(),
+            root_goal: root.id.clone(),
+            root_title: root.title.clone(),
+            unlocks: parent_title.to_string(),
+            handoff: node.handoff.clone(),
+        });
+    }
+    let mut children: Vec<&Node> = node
+        .needs
+        .iter()
+        .filter_map(|id| g.nodes.get(id))
+        .filter(|c| !c.done)
+        .collect();
+    children.sort_by_key(|c| (prio_ord(&c.priority), c.created));
+    for child in &children {
+        if let Some(act) = deepest_action(g, child, root, &node.title, visited) {
+            return Some(act);
+        }
+    }
+    let st = g.status(node);
+    if matches!(st, "open" | "review" | "claimed") {
+        let verb = match st {
+            "review" => "review",
+            "claimed" => "resume",
+            _ => "claim",
+        };
+        return Some(GoalAction {
+            action: verb.to_string(),
+            task: node.id.clone(),
+            title: node.title.clone(),
+            priority: node.priority.clone(),
+            root_goal: root.id.clone(),
+            root_title: root.title.clone(),
+            unlocks: parent_title.to_string(),
+            handoff: node.handoff.clone(),
+        });
+    }
+    None
+}
+
+fn next_goal_actions(g: &ProjectGraph) -> Vec<GoalAction> {
+    let mut out = Vec::new();
+    for root in g.root_goals() {
+        if root.done {
+            continue;
+        }
+        let mut visited = BTreeSet::new();
+        if let Some(act) = deepest_action(g, root, root, &root.title, &mut visited) {
+            out.push(act);
+        }
+    }
+    out
+}
+
+fn load_entries_for_goal(
+    root: &Path,
+    cfg: &Config,
+    selector: Option<&str>,
+) -> Result<Vec<ProjectEntry>, String> {
+    let entries = config::discover_projects(root, cfg, false)?;
+    match selector {
+        Some(sel) => Ok(vec![config::select_project(&entries, sel)?.clone()]),
+        None => Ok(entries),
+    }
+}
+
+struct LoadedGraph {
+    entry: ProjectEntry,
+    linked: bool,
+    graph: Option<ProjectGraph>,
+    error: Option<String>,
+}
+
+fn load_graphs_parallel(entries: &[ProjectEntry]) -> Vec<LoadedGraph> {
+    thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                s.spawn(move || match config::resolve_managed_target(e) {
+                    Ok((tdir, linked)) => match load_graph(&tdir) {
+                        Ok(g) => LoadedGraph {
+                            entry: e.clone(),
+                            linked,
+                            graph: Some(g),
+                            error: None,
+                        },
+                        Err(err) => LoadedGraph {
+                            entry: e.clone(),
+                            linked,
+                            graph: None,
+                            error: Some(err),
+                        },
+                    },
+                    Err(err) => LoadedGraph {
+                        entry: e.clone(),
+                        linked: e.has_link,
+                        graph: None,
+                        error: Some(err),
+                    },
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn print_tree(g: &ProjectGraph, node: &Node, indent: usize, visited: &mut BTreeSet<String>) {
+    let pad = " ".repeat(indent);
+    let badge = if node.done {
+        "done"
+    } else if node.invalidated_by != 0 {
+        "invalidated"
+    } else {
+        g.status(node)
+    };
+    let kind = if node.milestone { "GOAL" } else { "TASK" };
+    let short = &node.id[..node.id.len().min(12)];
+    let rev = if node.milestone && !node.reviewer.is_empty() {
+        format!(" (reviewer: {})", node.reviewer)
+    } else {
+        String::new()
+    };
+    let prio = if node.priority != "normal" {
+        format!("/{}", node.priority)
+    } else {
+        String::new()
+    };
+    println!("{}[{}{}] {} · {} {}{}", pad, badge, prio, kind, short, node.title, rev);
+    if !visited.insert(node.id.clone()) {
+        return;
+    }
+    let mut children: Vec<&Node> = node
+        .needs
+        .iter()
+        .filter_map(|id| g.nodes.get(id))
+        .collect();
+    children.sort_by_key(|c| (prio_ord(&c.priority), c.created));
+    for child in children {
+        print_tree(g, child, indent + 2, visited);
+    }
+}
+
+fn node_to_json(g: &ProjectGraph, node: &Node, visited: &mut BTreeSet<String>) -> Value {
+    let first_visit = visited.insert(node.id.clone());
+    let children: Vec<Value> = if first_visit {
+        let mut kids: Vec<&Node> = node.needs.iter().filter_map(|id| g.nodes.get(id)).collect();
+        kids.sort_by_key(|c| (prio_ord(&c.priority), c.created));
+        kids.into_iter().map(|c| node_to_json(g, c, visited)).collect()
+    } else {
+        Vec::new()
+    };
+    Value::Obj(vec![
+        ("id".to_string(), Value::Str(node.id.clone())),
+        ("title".to_string(), Value::Str(node.title.clone())),
+        ("acceptance".to_string(), Value::Str(node.acceptance.clone())),
+        ("kind".to_string(), Value::Str(if node.milestone { "goal" } else { "task" }.to_string())),
+        ("status".to_string(), Value::Str(g.status(node).to_string())),
+        ("priority".to_string(), Value::Str(node.priority.clone())),
+        ("owner".to_string(), Value::Str(node.owner.clone())),
+        ("reviewer".to_string(), Value::Str(node.reviewer.clone())),
+        ("invalidatedBy".to_string(), Value::Int(node.invalidated_by as i64)),
+        ("hold".to_string(), Value::Str(node.hold.clone())),
+        ("handoff".to_string(), Value::Str(node.handoff.clone())),
+        ("children".to_string(), Value::Arr(children)),
+    ])
+}
+
+fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool), String> {
+    let mut sel: Option<String> = None;
+    let mut as_json = false;
+    let mut strict = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            "--strict" => strict = true,
+            other if other.starts_with('-') => return Err(format!("Unknown option: {}", other)),
+            other => {
+                if sel.is_some() {
+                    return Err("Unexpected extra positional argument.".to_string());
+                }
+                sel = Some(other.to_string());
+            }
+        }
+    }
+    Ok((sel, as_json, strict))
+}
+
+fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (sel, as_json, strict) = parse_sel_and_flags(args)?;
+    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
+    let loaded = load_graphs_parallel(&entries);
+
+    if as_json {
+        let mut rows = Vec::new();
+        for lg in &loaded {
+            if let Some(ref g) = lg.graph {
+                let gaps = discover_gaps(g, strict);
+                let (goal_count, done_goals) = g.milestone_counts();
+                let conv = convergence_label(g, &gaps);
+                let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
+                let mut visited = BTreeSet::new();
+                let roots: Vec<Value> = g
+                    .root_goals()
+                    .into_iter()
+                    .map(|r| node_to_json(g, r, &mut visited))
+                    .collect();
+                rows.push(Value::Obj(vec![
+                    ("project".to_string(), Value::Str(lg.entry.rel.clone())),
+                    ("linked".to_string(), Value::Bool(lg.linked)),
+                    ("head".to_string(), Value::Str(g.head.clone())),
+                    ("goals".to_string(), Value::Int(goal_count as i64)),
+                    ("goalsDone".to_string(), Value::Int(done_goals as i64)),
+                    ("gaps".to_string(), Value::Int(gaps.len() as i64)),
+                    ("verified".to_string(), Value::Bool(verified)),
+                    ("convergence".to_string(), Value::Str(conv.to_string())),
+                    (
+                        "telemetry".to_string(),
+                        Value::Obj(vec![
+                            ("created".to_string(), Value::Int(g.created_count as i64)),
+                            ("completed".to_string(), Value::Int(g.completed_count as i64)),
+                            ("reopened".to_string(), Value::Int(g.reopened_count as i64)),
+                            ("returned".to_string(), Value::Int(g.returned_count as i64)),
+                        ]),
+                    ),
+                    ("tree".to_string(), Value::Arr(roots)),
+                ]));
+            } else {
+                rows.push(Value::Obj(vec![
+                    ("project".to_string(), Value::Str(lg.entry.rel.clone())),
+                    ("error".to_string(), json::opt_str(lg.error.as_deref())),
+                ]));
+            }
+        }
+        println!("{}", json::to_json_pretty(&Value::Obj(vec![("projects".to_string(), Value::Arr(rows))])));
+        return Ok(());
+    }
+
+    println!("rattleproject goal status · {} project(s)", loaded.len());
+    for lg in &loaded {
+        let Some(ref g) = lg.graph else {
+            println!("  [ERR] {}: {}", lg.entry.rel, lg.error.as_deref().unwrap_or("unknown"));
+            continue;
+        };
+        let gaps = discover_gaps(g, strict);
+        let (goal_count, done_goals) = g.milestone_counts();
+        let conv = convergence_label(g, &gaps);
+        let arrow = if lg.linked { " ->" } else { "" };
+        println!(
+            "\n{}{}  [{}/{} goals · {} gap(s) · {}]",
+            lg.entry.rel, arrow, done_goals, goal_count, gaps.len(), conv
+        );
+        if !g.project_goal.is_empty() {
+            println!("  Purpose: {}", g.project_goal);
+        }
+        let mut visited = BTreeSet::new();
+        for root_goal in g.root_goals() {
+            print_tree(g, root_goal, 2, &mut visited);
+        }
+        if goal_count == 0 {
+            println!("  (no formal goals/milestones yet — run rattleproject goal add)");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (sel, as_json, strict) = parse_sel_and_flags(args)?;
+    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
+    let loaded = load_graphs_parallel(&entries);
+
+    let mut total_gaps = 0usize;
+    let mut json_rows = Vec::new();
+    for lg in &loaded {
+        if let Some(ref g) = lg.graph {
+            let gaps = discover_gaps(g, strict);
+            total_gaps += gaps.len();
+            if as_json {
+                let items: Vec<Value> = gaps
+                    .iter()
+                    .map(|gp| {
+                        Value::Obj(vec![
+                            ("kind".to_string(), Value::Str(gp.kind.clone())),
+                            ("task".to_string(), Value::Str(gp.task.clone())),
+                            ("parent".to_string(), Value::Str(gp.parent.clone())),
+                            ("detail".to_string(), Value::Str(gp.detail.clone())),
+                        ])
+                    })
+                    .collect();
+                json_rows.push(Value::Obj(vec![
+                    ("project".to_string(), Value::Str(lg.entry.rel.clone())),
+                    ("count".to_string(), Value::Int(gaps.len() as i64)),
+                    ("gaps".to_string(), Value::Arr(items)),
+                ]));
+            }
+        }
+    }
+    if as_json {
+        let doc = Value::Obj(vec![
+            ("strict".to_string(), Value::Bool(strict)),
+            ("total".to_string(), Value::Int(total_gaps as i64)),
+            ("projects".to_string(), Value::Arr(json_rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!(
+        "rattleproject goal gaps · {} gap(s) across {} project(s){}",
+        total_gaps,
+        loaded.len(),
+        if strict { " (strict)" } else { "" }
+    );
+    for lg in &loaded {
+        let Some(ref g) = lg.graph else {
+            println!("  [ERR] {}: {}", lg.entry.rel, lg.error.as_deref().unwrap_or("unknown"));
+            continue;
+        };
+        let gaps = discover_gaps(g, strict);
+        if gaps.is_empty() {
+            println!("  [0] {}  (verified)", lg.entry.rel);
+            continue;
+        }
+        println!("  [{}] {}", gaps.len(), lg.entry.rel);
+        for gp in &gaps {
+            let short = if gp.task.len() >= 12 { &gp.task[..12] } else { &gp.task };
+            if short.is_empty() {
+                println!("      - [{}] {}", gp.kind, gp.detail);
+            } else {
+                println!("      - [{}] {} · {}", gp.kind, short, gp.detail);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (sel, as_json, strict) = parse_sel_and_flags(args)?;
+    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
+    let loaded = load_graphs_parallel(&entries);
+
+    let mut failed = 0usize;
+    let mut rows = Vec::new();
+    for lg in &loaded {
+        match lg.graph {
+            Some(ref g) => {
+                let gaps = discover_gaps(g, strict);
+                let (goal_count, done_goals) = g.milestone_counts();
+                let ok = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
+                let conv = convergence_label(g, &gaps);
+                if !ok {
+                    failed += 1;
+                }
+                if as_json {
+                    rows.push(Value::Obj(vec![
+                        ("project".to_string(), Value::Str(lg.entry.rel.clone())),
+                        ("verified".to_string(), Value::Bool(ok)),
+                        ("goals".to_string(), Value::Int(goal_count as i64)),
+                        ("goalsDone".to_string(), Value::Int(done_goals as i64)),
+                        ("gaps".to_string(), Value::Int(gaps.len() as i64)),
+                        ("convergence".to_string(), Value::Str(conv.to_string())),
+                    ]));
+                } else {
+                    let tag = if ok { "VERIFIED" } else { "NOT VERIFIED" };
+                    println!(
+                        "[{}] {}  ({}/{} goals · {} gap(s) · {})",
+                        tag, lg.entry.rel, done_goals, goal_count, gaps.len(), conv
+                    );
+                }
+            }
+            None => {
+                failed += 1;
+                let msg = lg.error.as_deref().unwrap_or("unknown");
+                if as_json {
+                    rows.push(Value::Obj(vec![
+                        ("project".to_string(), Value::Str(lg.entry.rel.clone())),
+                        ("verified".to_string(), Value::Bool(false)),
+                        ("error".to_string(), Value::Str(msg.to_string())),
+                    ]));
+                } else {
+                    println!("[ERROR] {} · {}", lg.entry.rel, msg);
+                }
+            }
+        }
+    }
+    if as_json {
+        let doc = Value::Obj(vec![
+            ("strict".to_string(), Value::Bool(strict)),
+            ("verified".to_string(), Value::Bool(failed == 0)),
+            ("failed".to_string(), Value::Int(failed as i64)),
+            ("projects".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+    }
+    if failed > 0 {
+        return Err(format!("{} project(s) not goal-verified.", failed));
+    }
+    Ok(())
+}
+
+fn cmd_goal_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (sel, as_json, _) = parse_sel_and_flags(args)?;
+    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
+    let loaded = load_graphs_parallel(&entries);
+
+    let mut actions = Vec::new();
+    for lg in &loaded {
+        let Some(ref g) = lg.graph else { continue };
+        for act in next_goal_actions(g) {
+            actions.push((lg.entry.rel.clone(), act));
+        }
+    }
+    actions.sort_by_key(|(rel, a)| {
+        let is_rev = a.action == "review";
+        let is_dec = a.action == "decompose";
+        (!is_rev, prio_ord(&a.priority), !is_dec, rel.clone())
+    });
+
+    if as_json {
+        let rows: Vec<Value> = actions
+            .iter()
+            .map(|(rel, a)| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(rel.clone())),
+                    ("action".to_string(), Value::Str(a.action.clone())),
+                    ("task".to_string(), Value::Str(a.task.clone())),
+                    ("priority".to_string(), Value::Str(a.priority.clone())),
+                    ("title".to_string(), Value::Str(a.title.clone())),
+                    ("unlocks".to_string(), Value::Str(a.unlocks.clone())),
+                    ("rootGoal".to_string(), Value::Str(a.root_goal.clone())),
+                    ("rootTitle".to_string(), Value::Str(a.root_title.clone())),
+                    ("handoff".to_string(), Value::Str(a.handoff.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("total".to_string(), Value::Int(rows.len() as i64)),
+            ("actions".to_string(), Value::Arr(rows)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+    println!("rattleproject goal next · {} action(s)", actions.len());
+    for (rel, a) in &actions {
+        let short = &a.task[..a.task.len().min(12)];
+        let handoff = if a.handoff.is_empty() { String::new() } else { format!(" (handoff: {})", a.handoff) };
+        println!(
+            "  [{}] {} · {} [{}] {}  (unlocks: {}){}",
+            a.priority, rel, short, a.action, a.title, a.unlocks, handoff
+        );
+    }
+    Ok(())
+}
+
+fn req_prefix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("rpgoal.{}.{}", std::process::id(), nanos)
+}
+
+fn ensure_worker(target_dir: &Path, agent_opt: Option<&str>) -> Result<String, String> {
+    if let Some(a) = agent_opt {
+        return Ok(a.to_string());
+    }
+    let w = rt::rt(&["worker", "rattleproject-goal"], Some(target_dir))?.trim().to_string();
+    if w.is_empty() {
+        return Err("rattletassk worker returned an empty identity.".to_string());
+    }
+    Ok(w)
+}
+
+fn resolve_target_dir(root: &Path, cfg: &Config, selector: &str) -> Result<(ProjectEntry, PathBuf), String> {
+    let entries = config::discover_projects(root, cfg, false)?;
+    let chosen = config::select_project(&entries, selector)?.clone();
+    let (target_dir, _) = config::resolve_managed_target(&chosen)?;
+    Ok((chosen, target_dir))
+}
+
+fn cmd_goal_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("Use: rattleproject goal add SELECTOR TITLE --criteria TEXT [--priority high|normal|low] [--reviewer NAME] [--parent GOAL_ID] [--agent WORKER]".to_string());
+    }
+    let selector = &args[0];
+    let title = &args[1];
+    let mut criteria: Option<String> = None;
+    let mut priority: Option<String> = None;
+    let mut reviewer: Option<String> = None;
+    let mut parent: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if i + 1 >= args.len() {
+            return Err(format!("Missing value for {}", flag));
+        }
+        let val = args[i + 1].clone();
+        match flag {
+            "--criteria" => criteria = Some(val),
+            "--priority" => {
+                if !matches!(val.as_str(), "high" | "normal" | "low") {
+                    return Err("Use --priority high|normal|low.".to_string());
+                }
+                priority = Some(val);
+            }
+            "--reviewer" => reviewer = Some(val),
+            "--parent" => parent = Some(val),
+            "--agent" => agent = Some(val),
+            other => return Err(format!("Unknown option for goal add: {}", other)),
+        }
+        i += 2;
+    }
+    let crit = criteria.ok_or_else(|| "Supply --criteria TEXT describing observable proof for this goal.".to_string())?;
+    let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
+    let parent_full = match parent {
+        Some(ref p) => Some(load_graph(&target_dir)?.resolve_id(p)?),
+        None => None,
+    };
+    let worker = ensure_worker(&target_dir, agent.as_deref())?;
+    let base = req_prefix();
+    let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
+
+    let out = rt::rt(
+        &["--agent", &worker, "--at", &head, "--request", &format!("{}.m", base), "milestone", title, &crit],
+        Some(&target_dir),
+    )?;
+    let ev = json::parse(&out).map_err(|e| format!("Invalid milestone receipt: {}", e))?;
+    let new_id = json_str(&ev, "task").to_string();
+    head = json_str(&ev, "id").to_string();
+
+    if let Some(ref p) = priority {
+        let out_p = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.p", base), "priority", &new_id, p],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_p)?, "id").to_string();
+    }
+    if let Some(ref r) = reviewer {
+        let out_r = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.r", base), "require", &new_id, r],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_r)?, "id").to_string();
+    }
+    if let Some(ref pid) = parent_full {
+        let out_n = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.n", base), "needs", pid, &new_id],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_n)?, "id").to_string();
+    }
+    println!("Added goal {} in {} (head {})", new_id, entry.rel, head);
+    Ok(())
+}
+
+struct ChildSpec {
+    is_subgoal: bool,
+    title: String,
+    criteria: String,
+}
+
+fn cmd_goal_decompose(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() < 4 {
+        return Err("Use: rattleproject goal decompose SELECTOR GOAL_ID (--task TITLE --done CRITERIA | --subgoal TITLE --criteria CRITERIA)... [--priority high|normal|low] [--reviewer NAME] [--agent WORKER]".to_string());
+    }
+    let selector = &args[0];
+    let goal_prefix = &args[1];
+    let mut children: Vec<ChildSpec> = Vec::new();
+    let mut priority: Option<String> = None;
+    let mut reviewer: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--task" => {
+                if i + 3 >= args.len() || args[i + 2] != "--done" {
+                    return Err("Pair each --task TITLE with --done CRITERIA.".to_string());
+                }
+                children.push(ChildSpec {
+                    is_subgoal: false,
+                    title: args[i + 1].clone(),
+                    criteria: args[i + 3].clone(),
+                });
+                i += 4;
+            }
+            "--subgoal" => {
+                if i + 3 >= args.len() || args[i + 2] != "--criteria" {
+                    return Err("Pair each --subgoal TITLE with --criteria CRITERIA.".to_string());
+                }
+                children.push(ChildSpec {
+                    is_subgoal: true,
+                    title: args[i + 1].clone(),
+                    criteria: args[i + 3].clone(),
+                });
+                i += 4;
+            }
+            "--priority" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --priority".to_string());
+                }
+                let val = args[i + 1].clone();
+                if !matches!(val.as_str(), "high" | "normal" | "low") {
+                    return Err("Use --priority high|normal|low.".to_string());
+                }
+                priority = Some(val);
+                i += 2;
+            }
+            "--reviewer" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --reviewer".to_string());
+                }
+                reviewer = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--agent" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --agent".to_string());
+                }
+                agent = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return Err(format!("Unknown option for goal decompose: {}", other)),
+        }
+    }
+    if children.is_empty() {
+        return Err("Supply at least one --task TITLE --done CRITERIA or --subgoal TITLE --criteria CRITERIA.".to_string());
+    }
+
+    let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
+    let graph = load_graph(&target_dir)?;
+    let parent_id = graph.resolve_id(goal_prefix)?;
+    let worker = ensure_worker(&target_dir, agent.as_deref())?;
+    let base = req_prefix();
+    let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
+
+    let mut created_ids = Vec::new();
+    for (idx, spec) in children.iter().enumerate() {
+        let op = if spec.is_subgoal { "milestone" } else { "create" };
+        let req_c = format!("{}.{}.c", base, idx);
+        let out = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &req_c, op, &spec.title, &spec.criteria],
+            Some(&target_dir),
+        )?;
+        let ev = json::parse(&out)?;
+        let cid = json_str(&ev, "task").to_string();
+        head = json_str(&ev, "id").to_string();
+
+        if let Some(ref p) = priority {
+            let out_p = rt::rt(
+                &["--agent", &worker, "--at", &head, "--request", &format!("{}.{}.p", base, idx), "priority", &cid, p],
+                Some(&target_dir),
+            )?;
+            head = json_str(&json::parse(&out_p)?, "id").to_string();
+        }
+        if let Some(ref r) = reviewer {
+            let out_r = rt::rt(
+                &["--agent", &worker, "--at", &head, "--request", &format!("{}.{}.r", base, idx), "require", &cid, r],
+                Some(&target_dir),
+            )?;
+            head = json_str(&json::parse(&out_r)?, "id").to_string();
+        }
+        let out_n = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.{}.n", base, idx), "needs", &parent_id, &cid],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_n)?, "id").to_string();
+        created_ids.push((if spec.is_subgoal { "subgoal" } else { "task" }, cid, spec.title.clone()));
+    }
+
+    println!("Decomposed {} in {} ({} child item(s), head {})", parent_id, entry.rel, created_ids.len(), head);
+    for (kind, cid, title) in created_ids {
+        println!("  + [{}] {} {}", kind, cid, title);
+    }
+    Ok(())
+}
+
+fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!(
+            "Usage:\n  \
+               rattleproject goal converge SELECTOR [--json] [--strict]\n  \
+               rattleproject goal converge SELECTOR --append GOAL_ID --type missing|partial|contradicts|unrequested \\\n    \
+                 --severity critical|high|medium|low --source REF --evidence TEXT --work TITLE --done CRITERIA [--agent WORKER]"
+        );
+        return Ok(());
+    }
+    let selector = &args[0];
+    let mut as_json = false;
+    let mut strict = false;
+    let mut append_goal: Option<String> = None;
+    let mut gap_type: Option<String> = None;
+    let mut severity: Option<String> = None;
+    let mut source_ref: Option<String> = None;
+    let mut evidence: Option<String> = None;
+    let mut work_title: Option<String> = None;
+    let mut done_criteria: Option<String> = None;
+    let mut agent: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { as_json = true; i += 1; }
+            "--strict" => { strict = true; i += 1; }
+            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--agent") => {
+                if i + 1 >= args.len() {
+                    return Err(format!("Missing value for {}", flag));
+                }
+                let val = args[i + 1].clone();
+                match flag {
+                    "--append" => append_goal = Some(val),
+                    "--type" => gap_type = Some(val),
+                    "--severity" => severity = Some(val),
+                    "--source" => source_ref = Some(val),
+                    "--evidence" => evidence = Some(val),
+                    "--work" => work_title = Some(val),
+                    "--done" => done_criteria = Some(val),
+                    "--agent" => agent = Some(val),
+                    _ => {}
+                }
+                i += 2;
+            }
+            other => return Err(format!("Unknown option for goal converge: {}", other)),
+        }
+    }
+
+    let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
+    let graph = load_graph(&target_dir)?;
+
+    if let Some(ref goal_prefix) = append_goal {
+        let gtype = gap_type.ok_or_else(|| "Supply --type missing|partial|contradicts|unrequested.".to_string())?;
+        if !matches!(gtype.as_str(), "missing" | "partial" | "contradicts" | "unrequested") {
+            return Err("Use --type missing|partial|contradicts|unrequested.".to_string());
+        }
+        let sev = severity.ok_or_else(|| "Supply --severity critical|high|medium|low.".to_string())?;
+        if !matches!(sev.as_str(), "critical" | "high" | "medium" | "low") {
+            return Err("Use --severity critical|high|medium|low.".to_string());
+        }
+        let sref = source_ref.ok_or_else(|| "Supply --source REF tracing the finding to its requirement or decision.".to_string())?;
+        let ev_text = evidence.ok_or_else(|| "Supply --evidence TEXT describing what was observed.".to_string())?;
+        let wtitle = work_title.ok_or_else(|| "Supply --work TITLE describing the remediation task.".to_string())?;
+        let dcrit = done_criteria.ok_or_else(|| "Supply --done CRITERIA describing observable proof.".to_string())?;
+
+        let goal_id = graph.resolve_id(goal_prefix)?;
+        let goal_node = graph.nodes.get(&goal_id).cloned()
+            .ok_or_else(|| "Resolved goal disappeared during replay.".to_string())?;
+        let worker = ensure_worker(&target_dir, agent.as_deref())?;
+        let base = req_prefix();
+        let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
+        let mut reopened = false;
+
+        if goal_node.done {
+            let expected = format!("Goal '{}' marked complete", goal_node.title);
+            let actual = format!("[{}/{}] gap at {}: {}", gtype, sev, sref, ev_text);
+            let out_re = rt::rt(
+                &["--agent", &worker, "--at", &head, "--request", &format!("{}.reopen", base), "reopen", &goal_id, &expected, &actual],
+                Some(&target_dir),
+            )?;
+            head = json_str(&json::parse(&out_re)?, "id").to_string();
+            reopened = true;
+        }
+
+        let task_title = format!("[{}/{}] {} (source: {})", gtype, sev, wtitle, sref);
+        let task_acc = format!("{} — Gap evidence: {}", dcrit, ev_text);
+        let out_c = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.create", base), "create", &task_title, &task_acc],
+            Some(&target_dir),
+        )?;
+        let ev_c = json::parse(&out_c)?;
+        let new_task_id = json_str(&ev_c, "task").to_string();
+        head = json_str(&ev_c, "id").to_string();
+
+        let mapped_prio = match sev.as_str() {
+            "critical" | "high" => "high",
+            "low" => "low",
+            _ => "normal",
+        };
+        if mapped_prio != "normal" {
+            let out_p = rt::rt(
+                &["--agent", &worker, "--at", &head, "--request", &format!("{}.prio", base), "priority", &new_task_id, mapped_prio],
+                Some(&target_dir),
+            )?;
+            head = json_str(&json::parse(&out_p)?, "id").to_string();
+        }
+
+        let out_n = rt::rt(
+            &["--agent", &worker, "--at", &head, "--request", &format!("{}.needs", base), "needs", &goal_id, &new_task_id],
+            Some(&target_dir),
+        )?;
+        head = json_str(&json::parse(&out_n)?, "id").to_string();
+
+        let note = if reopened { " (goal reopened)" } else { "" };
+        println!("Appended convergence task {} -> {}{} [{} priority] (head {})", new_task_id, goal_id, note, mapped_prio, head);
+        println!("  {}", task_title);
+        return Ok(());
+    }
+
+    // Read-only convergence audit packet (disregards completion status as proof)
+    let gaps = discover_gaps(&graph, strict);
+    let (goal_count, done_goals) = graph.milestone_counts();
+    let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
+    let conv = convergence_label(&graph, &gaps);
+
+    let mut nodes: Vec<&Node> = graph.nodes.values().collect();
+    nodes.sort_by_key(|n| (prio_ord(&n.priority), n.created));
+    let goals: Vec<&Node> = nodes.iter().copied().filter(|n| n.milestone).collect();
+    let tasks: Vec<&Node> = nodes.iter().copied().filter(|n| !n.milestone).collect();
+
+    if as_json {
+        let constraints_json: Vec<Value> = graph
+            .decisions
+            .iter()
+            .map(|(seq, text)| {
+                Value::Obj(vec![
+                    ("seq".to_string(), Value::Int(*seq as i64)),
+                    ("text".to_string(), Value::Str(text.clone())),
+                ])
+            })
+            .collect();
+        let goals_json: Vec<Value> = goals
+            .iter()
+            .map(|n| {
+                let ev = graph.completed_evidence.get(&n.id).map(String::as_str);
+                Value::Obj(vec![
+                    ("id".to_string(), Value::Str(n.id.clone())),
+                    ("title".to_string(), Value::Str(n.title.clone())),
+                    ("acceptance".to_string(), Value::Str(n.acceptance.clone())),
+                    ("status".to_string(), Value::Str(graph.status(n).to_string())),
+                    ("reviewer".to_string(), Value::Str(n.reviewer.clone())),
+                    ("needs".to_string(), Value::Arr(n.needs.iter().map(|x| Value::Str(x.clone())).collect())),
+                    ("claimedEvidence".to_string(), json::opt_str(ev)),
+                ])
+            })
+            .collect();
+        let tasks_json: Vec<Value> = tasks
+            .iter()
+            .map(|n| {
+                let ev = graph.completed_evidence.get(&n.id).map(String::as_str);
+                Value::Obj(vec![
+                    ("id".to_string(), Value::Str(n.id.clone())),
+                    ("title".to_string(), Value::Str(n.title.clone())),
+                    ("acceptance".to_string(), Value::Str(n.acceptance.clone())),
+                    ("status".to_string(), Value::Str(graph.status(n).to_string())),
+                    ("priority".to_string(), Value::Str(n.priority.clone())),
+                    ("claimedEvidence".to_string(), json::opt_str(ev)),
+                ])
+            })
+            .collect();
+        let gaps_json: Vec<Value> = gaps
+            .iter()
+            .map(|gp| {
+                Value::Obj(vec![
+                    ("kind".to_string(), Value::Str(gp.kind.clone())),
+                    ("task".to_string(), Value::Str(gp.task.clone())),
+                    ("parent".to_string(), Value::Str(gp.parent.clone())),
+                    ("detail".to_string(), Value::Str(gp.detail.clone())),
+                ])
+            })
+            .collect();
+        let doc = Value::Obj(vec![
+            ("project".to_string(), Value::Str(entry.rel.clone())),
+            ("head".to_string(), Value::Str(graph.head.clone())),
+            ("projectGoal".to_string(), Value::Str(graph.project_goal.clone())),
+            ("convergence".to_string(), Value::Str(conv.to_string())),
+            ("verified".to_string(), Value::Bool(verified)),
+            ("constraints".to_string(), Value::Arr(constraints_json)),
+            ("goals".to_string(), Value::Arr(goals_json)),
+            ("tasks".to_string(), Value::Arr(tasks_json)),
+            ("structuralGaps".to_string(), Value::Arr(gaps_json)),
+        ]);
+        println!("{}", json::to_json_pretty(&doc));
+        return Ok(());
+    }
+
+    println!(
+        "rattleproject goal converge · {}  [{}/{} goals · {} structural gap(s) · {}]",
+        entry.rel, done_goals, goal_count, gaps.len(), conv
+    );
+    println!("  Audit rule: disregard completed status as proof — verify actual artifacts against every item below.");
+    if !graph.project_goal.is_empty() {
+        println!("  Purpose: {}", graph.project_goal);
+    }
+    println!("\nConstraints / decisions ({})", graph.decisions.len());
+    for (seq, text) in &graph.decisions {
+        println!("  - #{}: {}", seq, first_line(text));
+    }
+    println!("\nGoals to audit ({})", goals.len());
+    for n in &goals {
+        let short = &n.id[..n.id.len().min(12)];
+        println!("  - [{}] {} {}", graph.status(n), short, n.title);
+        if !n.acceptance.is_empty() {
+            println!("      Criteria: {}", first_line(&n.acceptance));
+        }
+        if let Some(ev) = graph.completed_evidence.get(&n.id) {
+            println!("      Claimed:  {}", first_line(ev));
+        }
+    }
+    println!("\nTasks to audit ({})", tasks.len());
+    for n in &tasks {
+        let short = &n.id[..n.id.len().min(12)];
+        println!("  - [{}] {} {}", graph.status(n), short, n.title);
+        if let Some(ev) = graph.completed_evidence.get(&n.id) {
+            println!("      Claimed: {}", first_line(ev));
+        }
+    }
+    if !gaps.is_empty() {
+        println!("\nStructural gaps ({})", gaps.len());
+        for gp in &gaps {
+            let short = if gp.task.len() >= 12 { &gp.task[..12] } else { &gp.task };
+            println!("  - [{}] {} {}", gp.kind, short, gp.detail);
+        }
+    }
+    println!(
+        "\nNext: if code/artifacts have any gap, append it without rewriting history:\n  \
+         rattleproject goal converge {} --append <GOAL_ID> --type missing|partial|contradicts|unrequested \\\n    \
+           --severity critical|high|medium|low --source <REF> --evidence <OBS> --work <TITLE> --done <CRITERIA>",
+        entry.rel
+    );
+    Ok(())
+}
+
+pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!(
+            "rattleproject goal — closed-loop hierarchical goal engine over Rattletassk\n\n\
+             Subcommands:\n  \
+               goal status [SELECTOR] [--json] [--strict]    Goal -> subgoal -> task tree and convergence\n  \
+               goal gaps [SELECTOR] [--json] [--strict]      Discover missing/held/invalidated/orphan work\n  \
+               goal verify [SELECTOR] [--json] [--strict]    Exit 0 ONLY when all goals are done with 0 gaps\n  \
+               goal next [SELECTOR] [--json]                 Deepest actionable leaf (or decompose) per goal\n  \
+               goal converge SELECTOR [--json] [--strict]    Read-only intent & evidence audit packet\n  \
+               goal converge SELECTOR --append GOAL_ID --type T --severity S --source R --evidence E --work W --done C\n  \
+               goal add SELECTOR TITLE --criteria TEXT [--priority P] [--reviewer R] [--parent ID] [--agent W]\n  \
+               goal decompose SELECTOR GOAL_ID (--task T --done C | --subgoal T --criteria C)... [--priority P] [--reviewer R] [--agent W]"
+        );
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "status" => cmd_goal_status(root, cfg, &args[1..]),
+        "gaps" => cmd_goal_gaps(root, cfg, &args[1..]),
+        "verify" => cmd_goal_verify(root, cfg, &args[1..]),
+        "next" => cmd_goal_next(root, cfg, &args[1..]),
+        "converge" => cmd_goal_converge(root, cfg, &args[1..]),
+        "add" => cmd_goal_add(root, cfg, &args[1..]),
+        "decompose" => cmd_goal_decompose(root, cfg, &args[1..]),
+        other => Err(format!("Unknown goal subcommand: {}. Run 'rattleproject goal --help'.", other)),
+    }
+}
