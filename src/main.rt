@@ -49,7 +49,7 @@ Commands:
   doctor [--json]          Check CLI, config, links, README task IDs, and log integrity
   path SELECTOR            Print the resolved project directory (local or link target)
   head SELECTOR            Verify and print just the 64-char hex head for a project
-  goal <subcmd>            Closed-loop goals: status|gaps|verify|next|add|decompose|park|converge
+  goal <subcmd>            Closed-loop goals: status|gaps|verify|next|add|decompose|constraint|park|converge
   run PROJECT [--] <args...>
                            Exec rattletassk directly inside PROJECT (or its link target)
 
@@ -1155,7 +1155,43 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     let eligible: Vec<&RankedTask> = all_tasks.iter().filter(|t| !t.action.is_empty() && t.status != "review").collect();
     let errs: Vec<&LoadedProject> = loaded.iter().filter(|lp| lp.error.is_some()).collect();
 
+    let mut active_constraints: Vec<(String, u64, &'static str, String)> = Vec::new();
+    for lp in &loaded {
+        let Some(ref b) = lp.brief else { continue };
+        let Some(decs) = b.get("decisions").and_then(|v| v.as_arr()) else { continue };
+        let pairs: Vec<(u64, String)> = decs
+            .iter()
+            .map(|d| (get_i64(d, "seq").max(0) as u64, get_str(d, "text").to_string()))
+            .collect();
+        let sup = goal::superseded_decisions(&pairs);
+        let mut proj_constraints: Vec<(u64, &'static str, String)> = Vec::new();
+        for (seq, text) in &pairs {
+            if sup.contains_key(seq) {
+                continue;
+            }
+            if let Some((kind, body)) = goal::parse_constraint(text) {
+                proj_constraints.push((*seq, kind, body.to_string()));
+            }
+        }
+        proj_constraints.sort_by_key(|(seq, _, _)| *seq);
+        for (seq, kind, body) in proj_constraints {
+            active_constraints.push((lp.entry.rel.clone(), seq, kind, body));
+        }
+    }
+
     if as_json {
+        let constraints_json: Vec<Value> = active_constraints
+            .iter()
+            .map(|(rel, seq, kind, text)| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(rel.clone())),
+                    ("seq".to_string(), Value::Int(*seq as i64)),
+                    ("kind".to_string(), Value::Str((*kind).to_string())),
+                    ("text".to_string(), Value::Str(text.clone())),
+                    ("critical".to_string(), Value::Bool(true)),
+                ])
+            })
+            .collect();
         let proj_rows: Vec<Value> = loaded
             .iter()
             .map(|lp| {
@@ -1250,6 +1286,7 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             ("claimed".to_string(), Value::Int(claims.len() as i64)),
             ("blocked".to_string(), Value::Int(blocked.len() as i64)),
             ("eligible".to_string(), Value::Int(eligible.len() as i64)),
+            ("constraints".to_string(), Value::Arr(constraints_json)),
             ("pendingReviews".to_string(), Value::Arr(pending_reviews_json)),
             ("activeClaims".to_string(), Value::Arr(active_claims_json)),
             ("blockedTasks".to_string(), Value::Arr(blocked_tasks_json)),
@@ -1275,6 +1312,12 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         println!("\nErrors");
         for lp in &errs {
             println!("  [ERR] {}: {}", lp.entry.rel, lp.error.as_deref().unwrap_or("unknown"));
+        }
+    }
+    if !active_constraints.is_empty() {
+        println!("\nNon-negotiable constraints (CRITICAL if violated)");
+        for (rel, seq, kind, text) in &active_constraints {
+            println!("  - [{}] {} #{}: {}", kind, rel, seq, text);
         }
     }
     if !reviews.is_empty() {

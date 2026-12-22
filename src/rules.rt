@@ -138,3 +138,14 @@ pub fn disposition_exempts_verify(is_parked: bool, required_by_active_goal: bool
         false
     }
 }
+
+#[total]
+pub fn criteria_gap(strict: bool, has_criteria: bool) -> bool
+    ensures { result ≡ true ↔ (strict ≡ true × has_criteria ≡ false) }
+{
+    if strict {
+        !has_criteria
+    } else {
+        false
+    }
+}

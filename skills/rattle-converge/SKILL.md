@@ -19,15 +19,16 @@ rattleproject goal next [SELECTOR]
 ```
 Check `activeClaims` and `supersededBy` before touching anything. Never take over another worker's claim or act on a superseded decision.
 
-### 2. Define & decompose
-Ensure an explicit root goal (milestone) with observable acceptance criteria and an independent reviewer exists before executing:
+### 2. Minimal upfront seed (define & decompose)
+Seed only what matters upfront — the root goal, an observable done oracle (`--criteria`), hard non-negotiables / one-way doors / scope boundaries, and an independent reviewer. Do **not** over-specify two-way doors or write heavy PRDs before building; build fast and discover additional tasks empirically via `goal decompose` and `goal converge --append`.
 ```sh
+rattleproject goal constraint SELECTOR "Rule that must never be violated." --why "Why." --kind invariant|one-way-door|scope|constraint
 rattleproject goal add SELECTOR "Goal title" --criteria "Observable proof." --priority high --reviewer independent-verifier
 rattleproject goal decompose SELECTOR GOAL_ID \
   --subgoal "Subgoal 1" --criteria "Proof for subgoal 1." \
   --task "Concrete leaf task" --done "Check + observed result."
 ```
-Never execute an undecomposed goal (`undecomposed_goal`). Keep hierarchies shallow (Goal → Subgoal → Leaf Task).
+Never execute an undecomposed goal (`undecomposed_goal`) or leave a goal without observable `--criteria` (`missing_criteria` under `--strict`). Keep hierarchies shallow (Goal → Subgoal → Leaf Task).
 
 ### 3. Bounded corrective plan check (max 3 rounds)
 Before running a complex decomposition or corrective round, sanity-check the plan with a fresh-context read-only subagent against the project's decisions/constraints.
@@ -60,6 +61,7 @@ rattleproject goal converge SELECTOR --json --strict
 ```
 Spawn a **fresh-context read-only subagent** with ONLY the project path and that JSON packet. Instruct it to:
 - **Disregard `done` status and claimed evidence as proof.**
+- Check every active `invariants` entry (non-negotiable constraint / one-way door / scope boundary) from `goal converge --json` first — any violation is **`critical`** severity.
 - Inspect actual files, tests, links, and command outputs against every non-superseded decision, goal criterion, and task.
 - Verify no human-time artifacts were deleted and no unrequested destructive changes occurred.
 - Return findings classified as `missing`, `partial`, `contradicts`, or `unrequested` (with `critical`/`high`/`medium`/`low` severity, source ref, and observed evidence), OR return `APPROVED (0 findings)`.

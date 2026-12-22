@@ -737,6 +737,170 @@ class GoalEngineTests(unittest.TestCase):
                          "--max-corrective", "2", "--force", "--agent", w)
         self.assertEqual(forced.returncode, 0, forced.stderr)
 
+    def test_first_class_constraints_supersession_and_surfacing(self):
+        self.assertEqual(
+            self.rp("init", "conproj", "--title", "Constraint Project",
+                    "--purpose", "Verify first-class non-negotiable constraints.",
+                    "--next", "Initial implementation task.",
+                    "--done", "Implementation verified with tests.").returncode, 0
+        )
+        proj = self.root / "conproj"
+        w = run_rt(proj, self.env, "worker", "conbot")
+        init_tid = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+
+        # Add root goal and attach initial task so goal next surfaces this project
+        root_id = self.rp("goal", "add", "conproj", "Ship constrained service",
+                          "--criteria", "Service passes all constraint audits.",
+                          "--priority", "high", "--reviewer", "peer", "--agent", w).stdout.split()[2]
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "n.con", "needs", root_id, init_tid)
+
+        # Record a plain decision, an invariant, a scope rule, and then supersede the first invariant
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "d.plain",
+               "decision", "Prefer compact JSON output.", "Readability preference.")
+
+        c1 = self.rp("goal", "constraint", "conproj", "Never use Python at runtime.",
+                     "--why", "Zero runtime dependency boundary.", "--kind", "invariant", "--agent", w)
+        self.assertEqual(c1.returncode, 0, c1.stderr)
+        c1_seq = int(c1.stdout.split()[1].lstrip("#"))
+
+        c2 = self.rp("goal", "constraint", "conproj", "Do not modify external repositories.",
+                     "--why", "Scope boundary for this release.", "--kind", "scope", "--agent", w)
+        self.assertEqual(c2.returncode, 0, c2.stderr)
+        c2_seq = int(c2.stdout.split()[1].lstrip("#"))
+
+        c3 = self.rp("goal", "constraint", "conproj", "Never use third-party runtimes.",
+                     "--why", "Broader dependency boundary.", "--kind", "one-way-door",
+                     "--supersedes", str(c1_seq), "--agent", w)
+        self.assertEqual(c3.returncode, 0, c3.stderr)
+        c3_seq = int(c3.stdout.split()[1].lstrip("#"))
+
+        # Validation rejects blank text / blank why / bad kind / bad supersedes
+        self.assertNotEqual(self.rp("goal", "constraint", "conproj", "   ", "--why", "Reason.").returncode, 0)
+        self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Rule.", "--why", "  ").returncode, 0)
+        self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Rule.", "--why", "Why.", "--kind", "bogus").returncode, 0)
+        self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Rule.", "--why", "Why.", "--supersedes", "0").returncode, 0)
+
+        # goal constraint lists only active (non-superseded) constraints
+        cl_j = json.loads(self.rp("goal", "constraint", "conproj", "--json").stdout)
+        active_seqs = [c["seq"] for c in cl_j["constraints"]]
+        self.assertEqual(active_seqs, [c2_seq, c3_seq])
+        self.assertTrue(all(c["critical"] for c in cl_j["constraints"]))
+        cl_txt = self.rp("goal", "constraint", "conproj").stdout
+        self.assertIn("Do not modify external repositories.", cl_txt)
+        self.assertIn("Never use third-party runtimes.", cl_txt)
+        self.assertNotIn("Never use Python at runtime.", cl_txt)
+
+        # brief pins active constraints in text and JSON, excluding superseded invariant
+        br_txt = self.rp("brief").stdout
+        self.assertIn("Non-negotiable constraints (CRITICAL if violated)", br_txt)
+        self.assertIn("Do not modify external repositories.", br_txt)
+        self.assertIn("Never use third-party runtimes.", br_txt)
+        self.assertNotIn("Never use Python at runtime.", br_txt)
+        br_j = json.loads(self.rp("brief", "--json").stdout)
+        self.assertEqual([c["seq"] for c in br_j["constraints"]], [c2_seq, c3_seq])
+        self.assertTrue(all(c["critical"] for c in br_j["constraints"]))
+
+        # goal next surfaces active constraints in text and JSON, excluding superseded invariant
+        gn_txt = self.rp("goal", "next", "conproj").stdout
+        self.assertIn("Constraints (CRITICAL if violated)", gn_txt)
+        self.assertIn("Do not modify external repositories.", gn_txt)
+        self.assertIn("Never use third-party runtimes.", gn_txt)
+        self.assertNotIn("Never use Python at runtime.", gn_txt)
+        gn_j = json.loads(self.rp("goal", "next", "conproj", "--json").stdout)
+        self.assertEqual([c["seq"] for c in gn_j["constraints"]], [c2_seq, c3_seq])
+
+        # goal converge includes active invariants separately and annotates kind + critical on constraints
+        cv_txt = self.rp("goal", "converge", "conproj").stdout
+        self.assertIn("Non-negotiable constraints (CRITICAL if violated)", cv_txt)
+        self.assertIn(f"[superseded by #{c3_seq}]", cv_txt)
+        self.assertIn("Decisions (1)", cv_txt)
+        cv_j = json.loads(self.rp("goal", "converge", "conproj", "--json").stdout)
+        self.assertEqual([c["seq"] for c in cv_j["invariants"]], [c2_seq, c3_seq])
+        by_seq = {c["seq"]: c for c in cv_j["constraints"]}
+        self.assertEqual(by_seq[c1_seq]["supersededBy"], c3_seq)
+        self.assertEqual(by_seq[c1_seq]["kind"], "invariant")
+        self.assertTrue(by_seq[c1_seq]["critical"])
+        self.assertEqual(by_seq[c2_seq]["kind"], "scope")
+        self.assertEqual(by_seq[c3_seq]["kind"], "one-way-door")
+        plain = next(c for c in cv_j["constraints"] if "compact JSON" in c["text"])
+        self.assertEqual(plain["kind"], "decision")
+        self.assertFalse(plain["critical"])
+
+    def test_strict_missing_criteria_done_oracle(self):
+        self.assertEqual(
+            self.rp("init", "oracle", "--title", "Oracle Project",
+                    "--purpose", "Verify strict done-oracle enforcement.",
+                    "--next", "Complete initial work.",
+                    "--done", "Initial work verified.").returncode, 0
+        )
+        proj = self.root / "oracle"
+        w = run_rt(proj, self.env, "worker", "orbot")
+        init_tid = json.loads(run_rt(proj, self.env, "list", "--json"))["tasks"][0]["task"]
+
+        # goal add rejects blank --criteria
+        self.assertNotEqual(
+            self.rp("goal", "add", "oracle", "Empty", "--criteria", "   ", "--agent", w).returncode, 0
+        )
+
+        # Create a real criteria-backed goal and verify blank --subgoal --criteria is rejected on decompose
+        good_id = self.rp("goal", "add", "oracle", "Criteria-backed goal",
+                          "--criteria", "All automated assertions pass cleanly.",
+                          "--reviewer", "peer", "--agent", w).stdout.split()[2]
+        self.assertNotEqual(
+            self.rp("goal", "decompose", "oracle", good_id, "--subgoal", "Blank SG", "--criteria", "  ", "--agent", w).returncode, 0
+        )
+
+        # Complete child task and approve criteria-backed goal -> passes --strict with zero missing_criteria
+        h = run_rt(proj, self.env, "verify").split()[2]
+        run_rt(proj, self.env, "--agent", w, "--at", h, "--request", "nd.good", "needs", good_id, init_tid)
+        self.complete_leaf(proj, w, init_tid, "Ran initial work verification check.", "Initial work passed check with exit 0.")
+        self.submit_and_approve(proj, w, "peer", good_id, "All checks passed.", "Peer confirmed criteria.")
+        gaps_after = json.loads(self.rp("goal", "gaps", "oracle", "--strict", "--json").stdout)["projects"][0]["gaps"]
+        self.assertFalse(any(g["kind"] == "missing_criteria" for g in gaps_after))
+        v_strict_ok = self.rp("goal", "verify", "oracle", "--strict", "--json")
+        self.assertEqual(v_strict_ok.returncode, 0, v_strict_ok.stdout + v_strict_ok.stderr)
+        self.assertTrue(json.loads(v_strict_ok.stdout)["verified"])
+
+        # Defense-in-depth: even if a reader ever yields a milestone event with empty acceptance text,
+        # goal gaps/verify omits missing_criteria non-strict and emits it + exits non-zero under --strict.
+        shim_dir = self.root / "shim-bin"
+        shim_dir.mkdir()
+        bare_id = "b" * 32
+        bare_ev = json.dumps({
+            "v": 1, "seq": 1, "prev": "root", "at": 1, "by": "legacy",
+            "request": "", "event": "milestone", "task": bare_id,
+            "text": "Bare goal without criteria", "id": "c" * 64,
+        })
+        shim = shim_dir / "rattletassk"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"read\" ]; then\n"
+            f"  printf '%s\\n' '{bare_ev}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo 'rattletassk 0.5.0'\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        shim_env = dict(PATH=f"{shim_dir}:/usr/bin:/bin", HOME=self.env["HOME"])
+
+        def rp_shim(*args):
+            return subprocess.run(
+                [str(self.bin), *args],
+                cwd=self.root, env=shim_env,
+                capture_output=True, text=True, timeout=20,
+            )
+
+        gaps_normal = json.loads(rp_shim("goal", "gaps", "oracle", "--json").stdout)["projects"][0]["gaps"]
+        self.assertFalse(any(g["kind"] == "missing_criteria" for g in gaps_normal))
+        gaps_strict = json.loads(rp_shim("goal", "gaps", "oracle", "--strict", "--json").stdout)["projects"][0]["gaps"]
+        self.assertTrue(any(g["kind"] == "missing_criteria" and g["task"] == bare_id for g in gaps_strict))
+        v_strict_fail = rp_shim("goal", "verify", "oracle", "--strict", "--json")
+        self.assertNotEqual(v_strict_fail.returncode, 0)
+        self.assertFalse(json.loads(v_strict_fail.stdout)["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()
