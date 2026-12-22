@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.rattleproject-*.tmp
+.new-project-*.tmp
+.env
+.env.*
+*.pem
+*.key
+.idea/
+.vscode/
+.pytest_cache/
