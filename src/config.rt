@@ -225,7 +225,11 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
         if !matches!(sd, json::Value::Null) {
             let s = sd.as_str()
                 .ok_or_else(|| format!("{} 'standardsDir' must be a string.", CONFIG_FILE))?;
-            cfg.standards_dir = check_clean_relpath(s)?;
+            let clean = check_clean_relpath(s)?;
+            if let Some(top) = clean.split('/').next() {
+                cfg.ignore.insert(top.to_string());
+            }
+            cfg.standards_dir = clean;
         }
     }
     if let Some(ign) = raw.get("ignore") {

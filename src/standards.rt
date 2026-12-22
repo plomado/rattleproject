@@ -4,9 +4,14 @@
 use crate::config::{self, Config};
 use crate::json::{self, Value};
 use crate::rt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static STD_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const STANDARDS_README: &str = "# Workspace Standards
 
@@ -380,17 +385,40 @@ pub fn load_all(root: &Path, cfg: &Config) -> Result<(Vec<Standard>, Vec<String>
     Ok((standards, errors))
 }
 
-pub fn active_for_project<'a>(standards: &'a [Standard], project_rel: &str) -> Vec<&'a Standard> {
+pub fn is_code_project(entry_dir: &Path, target_dir: &Path, linked: bool) -> bool {
+    if linked {
+        return true;
+    }
+    for dir in [target_dir, entry_dir] {
+        for marker in [
+            "Cargo.toml",
+            "build.sh",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            "Makefile",
+        ] {
+            if config::path_lexists(&dir.join(marker)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn active_for_project<'a>(
+    standards: &'a [Standard],
+    project_rel: &str,
+    is_code: bool,
+) -> Vec<&'a Standard> {
     let proj_lower = project_rel.to_ascii_lowercase();
-    let base = Path::new(project_rel)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let group = project_rel
+    let segments: Vec<String> = proj_lower
         .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let base = segments.last().map(String::as_str).unwrap_or("");
+    let group = segments.first().map(String::as_str).unwrap_or("");
     standards
         .iter()
         .filter(|s| {
@@ -399,10 +427,16 @@ pub fn active_for_project<'a>(standards: &'a [Standard], project_rel: &str) -> V
             }
             for sc in parse_csv(&s.scope) {
                 let low = sc.to_ascii_lowercase();
-                if low == "all" || low == "code" || low == proj_lower || low == base || low == group {
+                if low == "all" {
                     return true;
                 }
-                if proj_lower.contains(&low) {
+                if low == "code" && is_code {
+                    return true;
+                }
+                if low == proj_lower || low == base || low == group {
+                    return true;
+                }
+                if segments.iter().any(|seg| seg == &low) {
                     return true;
                 }
             }
@@ -452,17 +486,35 @@ fn resolve_standard<'a>(standards: &'a [Standard], query: &str) -> Result<&'a St
     Ok(matches[0])
 }
 
-fn cmd_init(root: &Path, cfg: &Config) -> Result<(), String> {
+fn ensure_real_standards_dir(root: &Path, cfg: &Config, create: bool) -> Result<std::path::PathBuf, String> {
     let dir = root.join(&cfg.standards_dir);
     if !config::path_lexists(&dir) {
+        if !create {
+            return Err(format!("Standards directory {} does not exist.", cfg.standards_dir));
+        }
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
     }
+    let meta = fs::symlink_metadata(&dir)
+        .map_err(|e| format!("Cannot inspect {}: {}", dir.display(), e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("{} must be a regular directory (not a symlink).", cfg.standards_dir));
+    }
+    Ok(dir)
+}
+
+fn cmd_init(root: &Path, cfg: &Config) -> Result<(), String> {
+    let dir = ensure_real_standards_dir(root, cfg, true)?;
     let readme = dir.join("README.md");
     if !config::path_lexists(&readme) {
         rt::publish_file_atomic(&dir, "README.md", STANDARDS_README)?;
         println!("Initialized {}/README.md", cfg.standards_dir);
     } else {
+        let rmeta = fs::symlink_metadata(&readme)
+            .map_err(|e| format!("Cannot inspect {}: {}", readme.display(), e))?;
+        if rmeta.file_type().is_symlink() || !rmeta.file_type().is_file() {
+            return Err(format!("{}/README.md must be a regular file (not a symlink).", cfg.standards_dir));
+        }
         println!("{}/README.md already exists (left untouched).", cfg.standards_dir);
     }
     Ok(())
@@ -555,7 +607,8 @@ fn cmd_list(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
 
 fn cmd_show(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        return Err("Use: rattleproject standards show ID [--json]".to_string());
+        println!("Usage: rattleproject standards show ID [--json]");
+        return Ok(());
     }
     let id = &args[0];
     let as_json = match &args[1..] {
@@ -580,7 +633,8 @@ fn cmd_show(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
 
 fn cmd_search(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        return Err("Use: rattleproject standards search QUERY [--all] [--json]".to_string());
+        println!("Usage: rattleproject standards search QUERY [--all] [--json]");
+        return Ok(());
     }
     let query = args[0].trim();
     if query.is_empty() {
@@ -607,7 +661,8 @@ fn cmd_search(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
             || s.scope.to_ascii_lowercase().contains(&needle)
             || s.tags.iter().any(|t| t.to_ascii_lowercase().contains(&needle));
         let mut line_hits = Vec::new();
-        for (idx, line) in s.body.lines().enumerate() {
+        let raw_text = fs::read_to_string(root.join(&s.file)).unwrap_or_else(|_| s.body.clone());
+        for (idx, line) in raw_text.lines().enumerate() {
             if line.to_ascii_lowercase().contains(&needle) {
                 line_hits.push((idx + 1, line.trim().to_string()));
             }
@@ -659,36 +714,73 @@ fn cmd_search(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
 }
 
 fn write_replace_atomic(dir: &Path, filename: &str, content: &str) -> Result<(), String> {
-    let target = dir.join(filename);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".rattleproject-std-{}-{}.tmp", std::process::id(), nanos);
-    let tmp_path = dir.join(&tmp_name);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("Cannot create temp file {}: {}", tmp_path.display(), e))?;
-    use std::io::Write;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Cannot write {}: {}", tmp_path.display(), e));
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Cannot inspect {}: {}", dir.display(), e))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!("Standards directory {} must be a regular directory (not a symlink).", dir.display()));
     }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
+    let pid = std::process::id();
+    let mut temp_path: Option<std::path::PathBuf> = None;
+    for _ in 0..32 {
+        let seq = STD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".rattleproject-std-{}-{}.tmp", pid, seq));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                let write_res = f
+                    .write_all(content.as_bytes())
+                    .and_then(|_| f.sync_all());
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("Failed writing temp file {}: {}", candidate.display(), e));
+                }
+                temp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot create temp file in {}: {}", dir.display(), e)),
+        }
+    }
+    let tmp = temp_path.ok_or_else(|| "Could not allocate unique temp file.".to_string())?;
+    let target = dir.join(filename);
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
         return Err(format!("Cannot replace {}: {}", target.display(), e));
     }
-    if let Ok(df) = rt::open_dir_nofollow(dir) {
-        let _ = df.sync_all();
-    }
+    let df = rt::open_dir_nofollow(dir)?;
+    df.sync_all()
+        .map_err(|e| format!("Failed syncing directory {}: {}", dir.display(), e))?;
     Ok(())
 }
 
+fn has_supersede_cycle(standards: &[Standard], start_id: &str, new_target: &str) -> bool {
+    let mut cur = new_target.to_string();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    seen.insert(start_id.to_string());
+    loop {
+        if cur.is_empty() {
+            return false;
+        }
+        if !seen.insert(cur.clone()) {
+            return true;
+        }
+        match standards.iter().find(|s| s.id == cur) {
+            Some(s) => cur = s.superseded_by.clone(),
+            None => return false,
+        }
+    }
+}
+
 fn cmd_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("Usage: rattleproject standards add ID TITLE --rule TEXT [--enforce TEXT] [--why TEXT] [--severity critical|high|normal] [--scope S] [--tags t1,t2] [--supersedes OLD_ID]");
+        return Ok(());
+    }
+    if args.len() < 2 {
         return Err("Use: rattleproject standards add ID TITLE --rule TEXT [--enforce TEXT] [--why TEXT] [--severity critical|high|normal] [--scope S] [--tags t1,t2] [--supersedes OLD_ID]".to_string());
     }
     let id = norm_id(&args[0]);
@@ -717,10 +809,11 @@ fn cmd_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             "--enforce" => enforce = val,
             "--why" => rationale = val,
             "--severity" => {
-                if !matches!(val.as_str(), "critical" | "high" | "normal") {
+                let low = val.to_ascii_lowercase();
+                if !matches!(low.as_str(), "critical" | "high" | "normal") {
                     return Err("Use --severity critical|high|normal.".to_string());
                 }
-                severity = val;
+                severity = low;
             }
             "--scope" => {
                 if val.trim().is_empty() || config::has_control_chars(&val) {
@@ -728,7 +821,12 @@ fn cmd_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
                 }
                 scope = val;
             }
-            "--tags" => tags = parse_csv(&val),
+            "--tags" => {
+                if config::has_control_chars(&val) {
+                    return Err("Supply single-line comma-separated --tags (no newlines or control chars).".to_string());
+                }
+                tags = parse_csv(&val);
+            }
             "--supersedes" => supersedes = Some(norm_id(&val)),
             other => return Err(format!("Unknown option for standards add: {}", other)),
         }
@@ -739,18 +837,28 @@ fn cmd_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         return Err("Supply nonblank --rule TEXT.".to_string());
     }
 
-    let (standards, _) = load_all(root, cfg)?;
+    let (standards, load_errors) = load_all(root, cfg)?;
+    if !load_errors.is_empty() {
+        return Err(format!("Cannot add standard while {} has errors: {}", cfg.standards_dir, load_errors[0]));
+    }
     if standards.iter().any(|s| s.id == id) {
         return Err(format!("Standard '{}' already exists (use 'rattleproject standards update').", id));
     }
     let old_to_update = match supersedes {
-        Some(ref old_id) => Some(resolve_standard(&standards, old_id)?.clone()),
+        Some(ref old_id) => {
+            let old = resolve_standard(&standards, old_id)?.clone();
+            if old.status != "active" {
+                return Err(format!("Cannot supersede {} because its status is '{}'.", old.id, old.status));
+            }
+            Some(old)
+        }
         None => None,
     };
 
-    let dir = root.join(&cfg.standards_dir);
-    if !config::path_lexists(&dir) {
-        cmd_init(root, cfg)?;
+    let dir = ensure_real_standards_dir(root, cfg, true)?;
+    let readme = dir.join("README.md");
+    if !config::path_lexists(&readme) {
+        rt::publish_file_atomic(&dir, "README.md", STANDARDS_README)?;
     }
     let today = crate::today_ymd();
     let filename = format!("{}.md", slugify(&id, title));
@@ -796,13 +904,21 @@ fn cmd_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    if args.len() < 3 || args[0] == "-h" || args[0] == "--help" {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("Usage: rattleproject standards update ID [--title T] [--rule TEXT] [--enforce TEXT] [--why TEXT] [--severity S] [--scope S] [--tags T] [--status active|deprecated|superseded] [--superseded-by OTHER] [--note CHANGE]");
+        return Ok(());
+    }
+    if args.len() < 3 {
         return Err("Use: rattleproject standards update ID [--title T] [--rule TEXT] [--enforce TEXT] [--why TEXT] [--severity S] [--scope S] [--tags T] [--status active|deprecated|superseded] [--superseded-by OTHER] [--note CHANGE]".to_string());
     }
-    let (standards, _) = load_all(root, cfg)?;
+    let (standards, load_errors) = load_all(root, cfg)?;
+    if !load_errors.is_empty() {
+        return Err(format!("Cannot update standard while {} has errors: {}", cfg.standards_dir, load_errors[0]));
+    }
     let mut doc = resolve_standard(&standards, &args[0])?.clone();
     let mut note: Option<String> = None;
     let mut changed: Vec<&str> = Vec::new();
+    let mut explicit_superseded_by = false;
     let mut i = 1;
     while i < args.len() {
         if i + 1 >= args.len() {
@@ -827,10 +943,11 @@ fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
             "--enforce" => { doc.enforce = val.trim().to_string(); changed.push("enforce"); }
             "--why" => { doc.rationale = val.trim().to_string(); changed.push("rationale"); }
             "--severity" => {
-                if !matches!(val.as_str(), "critical" | "high" | "normal") {
+                let low = val.to_ascii_lowercase();
+                if !matches!(low.as_str(), "critical" | "high" | "normal") {
                     return Err("Use --severity critical|high|normal.".to_string());
                 }
-                doc.severity = val;
+                doc.severity = low;
                 changed.push("severity");
             }
             "--scope" => {
@@ -840,12 +957,19 @@ fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
                 doc.scope = val;
                 changed.push("scope");
             }
-            "--tags" => { doc.tags = parse_csv(&val); changed.push("tags"); }
+            "--tags" => {
+                if config::has_control_chars(&val) {
+                    return Err("Supply single-line comma-separated --tags (no newlines or control chars).".to_string());
+                }
+                doc.tags = parse_csv(&val);
+                changed.push("tags");
+            }
             "--status" => {
-                if !matches!(val.as_str(), "active" | "deprecated" | "superseded") {
+                let low = val.to_ascii_lowercase();
+                if !matches!(low.as_str(), "active" | "deprecated" | "superseded") {
                     return Err("Use --status active|deprecated|superseded.".to_string());
                 }
-                doc.status = val;
+                doc.status = low;
                 changed.push("status");
             }
             "--superseded-by" => {
@@ -854,6 +978,7 @@ fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
                     return Err("A standard cannot supersede itself.".to_string());
                 }
                 doc.superseded_by = target.id.clone();
+                explicit_superseded_by = true;
                 changed.push("superseded_by");
             }
             "--note" => note = Some(val),
@@ -864,8 +989,17 @@ fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
     if changed.is_empty() && note.is_none() {
         return Err("Supply at least one field to update.".to_string());
     }
-    if doc.status == "superseded" && doc.superseded_by.is_empty() {
-        return Err("Status 'superseded' requires --superseded-by ID.".to_string());
+    if doc.status == "superseded" {
+        if doc.superseded_by.is_empty() {
+            return Err("Status 'superseded' requires --superseded-by ID.".to_string());
+        }
+        if has_supersede_cycle(&standards, &doc.id, &doc.superseded_by) {
+            return Err(format!("Supersession cycle detected involving {} -> {}.", doc.id, doc.superseded_by));
+        }
+    } else if explicit_superseded_by {
+        return Err("--superseded-by is only valid when status is 'superseded'.".to_string());
+    } else {
+        doc.superseded_by.clear();
     }
     let today = crate::today_ymd();
     doc.updated = today.clone();
@@ -874,7 +1008,7 @@ fn cmd_update(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
         None => format!("Updated {}.", changed.join(", ")),
     };
     doc.history.push(format!("{}: {}", today, summary));
-    let dir = root.join(&cfg.standards_dir);
+    let dir = ensure_real_standards_dir(root, cfg, false)?;
     let fname = Path::new(&doc.file)
         .file_name()
         .ok_or_else(|| "Invalid standard filename.".to_string())?
@@ -903,14 +1037,18 @@ fn cmd_check(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         }
     }
     let (standards, mut errors) = load_all(root, cfg)?;
-    let selected_rel = if let Some(ref sel) = selector {
+    let selected_info = if let Some(ref sel) = selector {
         let entries = config::discover_projects(root, cfg, false)?;
-        Some(config::select_project(&entries, sel)?.rel.clone())
+        let chosen = config::select_project(&entries, sel)?;
+        let (target_dir, linked) = config::resolve_managed_target(chosen)?;
+        let is_code = is_code_project(&chosen.path, &target_dir, linked);
+        Some((chosen.rel.clone(), is_code))
     } else {
         None
     };
-    let applicable: Vec<&Standard> = match selected_rel.as_deref() {
-        Some(rel) => active_for_project(&standards, rel),
+    let selected_rel = selected_info.as_ref().map(|(r, _)| r.clone());
+    let applicable: Vec<&Standard> = match selected_info.as_ref() {
+        Some((rel, is_code)) => active_for_project(&standards, rel, *is_code),
         None => standards.iter().filter(|s| s.status == "active").collect(),
     };
     let critical_count = applicable.iter().filter(|s| s.severity == "critical").count();

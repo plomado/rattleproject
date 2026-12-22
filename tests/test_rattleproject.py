@@ -1286,7 +1286,7 @@ class StandardsTests(unittest.TestCase):
         cv_j = json.loads(self.rp("goal", "converge", "app", "--json").stdout)
         self.assertEqual([s["id"] for s in cv_j["workspaceStandards"]], ["STD-002", "STD-003"])
 
-        # Malformed / duplicate / dangling standard caught by standards check & doctor
+        # Malformed / duplicate / dangling standard caught by standards check, doctor, and goal converge
         (self.root / "standards/bad.md").write_text("not frontmatter\n", encoding="utf-8")
         (self.root / "standards/dangling.md").write_text(
             "---\nid: STD-999\ntitle: Dangling\nstatus: superseded\nseverity: normal\nscope: all\nsuperseded_by: STD-NOPE\n---\n\n## Rule\nx\n",
@@ -1297,6 +1297,42 @@ class StandardsTests(unittest.TestCase):
         self.assertFalse(json.loads(ck_bad.stdout)["ok"])
         self.assertGreaterEqual(len(json.loads(ck_bad.stdout)["errors"]), 2)
         self.assertNotEqual(self.rp("doctor").returncode, 0)
+        cv_err = json.loads(self.rp("goal", "converge", "app", "--json").stdout)
+        self.assertGreaterEqual(len(cv_err["standardsErrors"]), 2)
+        self.assertIn("Standards errors", self.rp("goal", "converge", "app").stdout)
+
+        # Clean up bad files and verify R1 hardening:
+        # (a) --tags newline rejected; (b) scope substring & code-only scoping; (c) re-supersede & cycle rejected; (d) raw file line numbers
+        (self.root / "standards/bad.md").unlink()
+        (self.root / "standards/dangling.md").unlink()
+        self.assertNotEqual(
+            self.rp("standards", "add", "STD-010", "Bad tag", "--rule", "R.", "--tags", "ok\nevil: true").returncode, 0
+        )
+        self.assertNotEqual(
+            self.rp("standards", "update", "STD-002", "--tags", "ok\nevil: true").returncode, 0
+        )
+        # Re-superseding already-superseded STD-001 rejected
+        self.assertNotEqual(
+            self.rp("standards", "add", "STD-011", "Bad supersede", "--rule", "R.", "--supersedes", "STD-001").returncode, 0
+        )
+        # Uppercase enum normalized
+        uc = self.rp("standards", "add", "STD-012", "Code-only rule", "--rule", "Compile cleanly.", "--severity", "CRITICAL", "--scope", "code")
+        self.assertEqual(uc.returncode, 0, uc.stderr)
+        # "app" does NOT match "wrapper", and non-code "wrapper" does NOT get scope:code STD-012
+        self.assertEqual(
+            self.rp("init", "wrapper", "--title", "Wrapper", "--purpose", "Non-code project.",
+                    "--next", "Review wrapper notes.", "--done", "Notes reviewed.").returncode, 0
+        )
+        cv_wrap = json.loads(self.rp("goal", "converge", "wrapper", "--json").stdout)
+        wrap_ids = [s["id"] for s in cv_wrap["workspaceStandards"]]
+        self.assertIn("STD-002", wrap_ids)
+        self.assertNotIn("STD-003", wrap_ids)
+        self.assertNotIn("STD-012", wrap_ids)
+        # Raw file line number matches actual file line containing "checkboxes"
+        sr2 = json.loads(self.rp("standards", "search", "checkboxes", "--json").stdout)
+        match_line = sr2["hits"][0]["matches"][0]["line"]
+        raw_lines = (self.root / sr2["hits"][0]["file"]).read_text(encoding="utf-8").splitlines()
+        self.assertIn("checkboxes", raw_lines[match_line - 1].lower())
 
 
 if __name__ == "__main__":

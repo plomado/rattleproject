@@ -1858,8 +1858,12 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     // Read-only convergence audit packet (disregards completion status as proof)
     let gaps = discover_gaps(&graph, strict, max_corrective);
     let superseded = superseded_decisions(&graph.decisions);
-    let (all_stds, _) = standards::load_all(root, cfg).unwrap_or_else(|_| (Vec::new(), Vec::new()));
-    let ws_stds: Vec<&standards::Standard> = standards::active_for_project(&all_stds, &entry.rel);
+    let (all_stds, std_errors) = match standards::load_all(root, cfg) {
+        Ok(pair) => pair,
+        Err(e) => (Vec::new(), vec![e]),
+    };
+    let is_code = standards::is_code_project(&entry.path, &target_dir, entry.has_link);
+    let ws_stds: Vec<&standards::Standard> = standards::active_for_project(&all_stds, &entry.rel, is_code);
     let (goal_count, done_goals) = graph.milestone_counts();
     let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
     let conv = convergence_label(&graph, &gaps);
@@ -1963,6 +1967,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             ("convergence".to_string(), Value::Str(conv.to_string())),
             ("verified".to_string(), Value::Bool(verified)),
             ("workspaceStandards".to_string(), Value::Arr(ws_stds_json)),
+            ("standardsErrors".to_string(), Value::Arr(std_errors.iter().map(|e| Value::Str(e.clone())).collect())),
             ("invariants".to_string(), Value::Arr(invariants_json)),
             ("constraints".to_string(), Value::Arr(constraints_json)),
             ("goals".to_string(), Value::Arr(goals_json)),
@@ -2008,6 +2013,12 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         println!("\nSuperseded constraints ({})", superseded_tagged.len());
         for (seq, kind, body, by) in &superseded_tagged {
             println!("  - [{}] #{}: {} [superseded by #{}]", kind, seq, body, by);
+        }
+    }
+    if !std_errors.is_empty() {
+        println!("\nStandards errors ({})", std_errors.len());
+        for se in &std_errors {
+            println!("  [ERR] {}", se);
         }
     }
     if !ws_stds.is_empty() {
