@@ -1334,6 +1334,45 @@ class StandardsTests(unittest.TestCase):
         raw_lines = (self.root / sr2["hits"][0]["file"]).read_text(encoding="utf-8").splitlines()
         self.assertIn("checkboxes", raw_lines[match_line - 1].lower())
 
+        # Custom standardsDir + explicit ignore list must still exclude custom standardsDir from discovery.
+        cfg_file = self.root / ".rattleproject.json"
+        orig_cfg = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+        cfg_file.write_text(json.dumps({
+            "version": 1,
+            "standardsDir": "policies",
+            "ignore": [".git", "node_modules"],
+        }), encoding="utf-8")
+        (self.root / "policies" / "nested").mkdir(parents=True)
+        (self.root / "policies" / "nested" / "project.jsonl").write_text("{}\n", encoding="utf-8")
+        try:
+            st_custom = self.rp("status", "--json")
+            self.assertEqual(st_custom.returncode, 0, st_custom.stderr)
+            found_paths = [p["path"] for p in json.loads(st_custom.stdout)["projects"]]
+            self.assertFalse(any(p.startswith("policies") for p in found_paths), found_paths)
+            doc_custom = self.rp("doctor", "--json")
+            self.assertEqual(doc_custom.returncode, 0, doc_custom.stderr)
+            self.assertEqual(json.loads(doc_custom.stdout)["errors"], 0, doc_custom.stdout)
+            # Nested standardsDir skips only docs/standards, not sibling docs/real-proj
+            cfg_file.write_text(json.dumps({
+                "version": 1,
+                "standardsDir": "docs/standards",
+                "ignore": [".git", "node_modules"],
+            }), encoding="utf-8")
+            (self.root / "docs" / "standards" / "nested").mkdir(parents=True)
+            (self.root / "docs" / "standards" / "nested" / "project.jsonl").write_text("{}\n", encoding="utf-8")
+            (self.root / "docs" / "real-proj").mkdir(parents=True)
+            (self.root / "docs" / "real-proj" / "project.jsonl").write_text("{}\n", encoding="utf-8")
+            st_nested = self.rp("status", "--json")
+            self.assertEqual(st_nested.returncode, 0, st_nested.stderr)
+            nested_paths = [p["path"] for p in json.loads(st_nested.stdout)["projects"]]
+            self.assertFalse(any(p.startswith("docs/standards") for p in nested_paths), nested_paths)
+            self.assertIn("docs/real-proj", nested_paths)
+        finally:
+            if orig_cfg is None:
+                cfg_file.unlink()
+            else:
+                cfg_file.write_text(orig_cfg, encoding="utf-8")
+
 
 if __name__ == "__main__":
     unittest.main()

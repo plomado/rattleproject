@@ -225,11 +225,7 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
         if !matches!(sd, json::Value::Null) {
             let s = sd.as_str()
                 .ok_or_else(|| format!("{} 'standardsDir' must be a string.", CONFIG_FILE))?;
-            let clean = check_clean_relpath(s)?;
-            if let Some(top) = clean.split('/').next() {
-                cfg.ignore.insert(top.to_string());
-            }
-            cfg.standards_dir = clean;
+            cfg.standards_dir = check_clean_relpath(s)?;
         }
     }
     if let Some(ign) = raw.get("ignore") {
@@ -247,6 +243,9 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
             }
             cfg.ignore = set;
         }
+    }
+    if !cfg.standards_dir.contains('/') {
+        cfg.ignore.insert(cfg.standards_dir.clone());
     }
     Ok(cfg)
 }
@@ -291,8 +290,19 @@ fn walk_zero_config(
     root: &Path,
     dir: &Path,
     ignore: &BTreeSet<String>,
+    standards_dir: &str,
     out: &mut Vec<ProjectEntry>,
 ) -> Result<(), String> {
+    if dir != root {
+        let rel = dir
+            .strip_prefix(root)
+            .map_err(|_| "Internal path error during discovery.".to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == standards_dir {
+            return Ok(());
+        }
+    }
     let has_log = path_lexists(&dir.join(LOG_NAME));
     let has_link = path_lexists(&dir.join(LINK_FILE));
     if has_log || has_link {
@@ -336,7 +346,7 @@ fn walk_zero_config(
     }
     subdirs.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, path) in subdirs {
-        walk_zero_config(root, &path, ignore, out)?;
+        walk_zero_config(root, &path, ignore, standards_dir, out)?;
     }
     Ok(())
 }
@@ -394,7 +404,7 @@ pub fn discover_projects(
         }
         return Ok(entries);
     }
-    walk_zero_config(root, root, &cfg.ignore, &mut entries)?;
+    walk_zero_config(root, root, &cfg.ignore, &cfg.standards_dir, &mut entries)?;
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(entries)
 }
