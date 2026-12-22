@@ -46,6 +46,8 @@ Commands:
   find QUERY [--json] [--project SELECTOR]
                            Search event text across all managed projects
   doctor [--json]          Check CLI, config, links, README task IDs, and log integrity
+  path SELECTOR            Print the resolved target directory for a project
+  head SELECTOR            Verify and print just the 64-char hex head for a project
   run PROJECT [--] <args...>
                            Exec rattletassk directly inside PROJECT (or its link target)
 
@@ -944,6 +946,7 @@ struct RankedTask {
     owner: String,
     reviewer: String,
     hold: String,
+    handoff: String,
     created: i64,
     title: String,
     needs_count: usize,
@@ -970,6 +973,7 @@ fn collect_tasks(loaded: &[LoadedProject]) -> Vec<RankedTask> {
                 owner: get_str(t, "owner").to_string(),
                 reviewer: get_str(t, "reviewer").to_string(),
                 hold: first_line(get_str(t, "hold")).to_string(),
+                handoff: first_line(get_str(t, "handoff")).to_string(),
                 created: get_i64(t, "created"),
                 title: first_line(get_str(t, "title")).to_string(),
                 needs_count,
@@ -1050,6 +1054,7 @@ fn cmd_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
                         ("priority".to_string(), Value::Str(t.priority.clone())),
                         ("status".to_string(), Value::Str(t.status.clone())),
                         ("owner".to_string(), Value::Str(t.owner.clone())),
+                        ("handoff".to_string(), Value::Str(t.handoff.clone())),
                         ("title".to_string(), Value::Str(t.title.clone())),
                     ])
                 })
@@ -1074,6 +1079,7 @@ fn cmd_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
                     ("priority".to_string(), Value::Str(t.priority.clone())),
                     ("action".to_string(), Value::Str(t.action.clone())),
                     ("status".to_string(), Value::Str(t.status.clone())),
+                    ("handoff".to_string(), Value::Str(t.handoff.clone())),
                     ("title".to_string(), Value::Str(t.title.clone())),
                 ])
             })
@@ -1099,7 +1105,8 @@ fn cmd_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         let short = if t.task.len() >= 12 { &t.task[..12] } else { &t.task };
         let arrow = if t.linked { " ->" } else { "" };
         let act = if t.action.is_empty() { &t.status } else { &t.action };
-        println!("  [{}] {}{} · {} [{}] {}", t.priority, t.project, arrow, short, act, t.title);
+        let handoff_note = if t.handoff.is_empty() { String::new() } else { format!(" (handoff: {})", t.handoff) };
+        println!("  [{}] {}{} · {} [{}] {}{}", t.priority, t.project, arrow, short, act, t.title, handoff_note);
     }
     let active_projects = loaded
         .iter()
@@ -1161,12 +1168,65 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
                     ("linked".to_string(), Value::Bool(lp.linked)),
                     ("events".to_string(), b.map(|v| Value::Int(get_i64(v, "events"))).unwrap_or(Value::Null)),
                     ("head".to_string(), json::opt_str(b.map(|v| get_str(v, "head")))),
+                    ("goal".to_string(), json::opt_str(b.map(|v| first_line(get_str(v, "goal"))))),
+                    ("milestones".to_string(), b.and_then(|v| v.get("milestones").cloned()).unwrap_or(Value::Null)),
                     ("counts".to_string(), b.and_then(|v| v.get("counts").cloned()).unwrap_or(Value::Null)),
                     ("latestDecision".to_string(), json::opt_str(latest_dec.as_deref())),
                     ("error".to_string(), json::opt_str(lp.error.as_deref())),
                 ])
             })
             .collect();
+        let pending_reviews_json: Vec<Value> = reviews
+            .iter()
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("owner".to_string(), Value::Str(t.owner.clone())),
+                    ("reviewer".to_string(), Value::Str(t.reviewer.clone())),
+                    ("submission".to_string(), Value::Str(t.submission.clone())),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let active_claims_json: Vec<Value> = claims
+            .iter()
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("owner".to_string(), Value::Str(t.owner.clone())),
+                    ("priority".to_string(), Value::Str(t.priority.clone())),
+                    ("handoff".to_string(), Value::Str(t.handoff.clone())),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let blocked_tasks_json: Vec<Value> = blocked
+            .iter()
+            .map(|t| {
+                Value::Obj(vec![
+                    ("project".to_string(), Value::Str(t.project.clone())),
+                    ("task".to_string(), Value::Str(t.task.clone())),
+                    ("priority".to_string(), Value::Str(t.priority.clone())),
+                    ("hold".to_string(), Value::Str(t.hold.clone())),
+                    ("needsCount".to_string(), Value::Int(t.needs_count as i64)),
+                    ("title".to_string(), Value::Str(t.title.clone())),
+                ])
+            })
+            .collect();
+        let mut latest_decisions_json = Vec::new();
+        for lp in &loaded {
+            let Some(ref b) = lp.brief else { continue };
+            let Some(decs) = b.get("decisions").and_then(|v| v.as_arr()) else { continue };
+            if let Some(d) = decs.first() {
+                latest_decisions_json.push(Value::Obj(vec![
+                    ("project".to_string(), Value::Str(lp.entry.rel.clone())),
+                    ("seq".to_string(), Value::Int(get_i64(d, "seq"))),
+                    ("text".to_string(), Value::Str(first_line(get_str(d, "text")).to_string())),
+                ]));
+            }
+        }
         let top_next: Vec<Value> = eligible
             .iter()
             .take(10)
@@ -1175,6 +1235,7 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
                     ("project".to_string(), Value::Str(t.project.clone())),
                     ("task".to_string(), Value::Str(t.task.clone())),
                     ("priority".to_string(), Value::Str(t.priority.clone())),
+                    ("handoff".to_string(), Value::Str(t.handoff.clone())),
                     ("title".to_string(), Value::Str(t.title.clone())),
                 ])
             })
@@ -1187,6 +1248,10 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
             ("claimed".to_string(), Value::Int(claims.len() as i64)),
             ("blocked".to_string(), Value::Int(blocked.len() as i64)),
             ("eligible".to_string(), Value::Int(eligible.len() as i64)),
+            ("pendingReviews".to_string(), Value::Arr(pending_reviews_json)),
+            ("activeClaims".to_string(), Value::Arr(active_claims_json)),
+            ("blockedTasks".to_string(), Value::Arr(blocked_tasks_json)),
+            ("latestDecisions".to_string(), Value::Arr(latest_decisions_json)),
             ("topNext".to_string(), Value::Arr(top_next)),
             ("workspace".to_string(), Value::Arr(proj_rows)),
         ]);
@@ -1221,7 +1286,8 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         println!("\nActive claims");
         for t in &claims {
             let short = &t.task[..t.task.len().min(12)];
-            println!("  - {} · {} ({}) {}", t.project, short, t.owner, t.title);
+            let handoff_note = if t.handoff.is_empty() { String::new() } else { format!(" — handoff: {}", t.handoff) };
+            println!("  - {} · {} ({}) {}{}", t.project, short, t.owner, t.title, handoff_note);
         }
     }
     if !blocked.is_empty() {
@@ -1242,7 +1308,8 @@ fn cmd_brief(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         println!("\nTop eligible next");
         for t in eligible.iter().take(10) {
             let short = &t.task[..t.task.len().min(12)];
-            println!("  - [{}] {} · {} {}", t.priority, t.project, short, t.title);
+            let handoff_note = if t.handoff.is_empty() { String::new() } else { format!(" (handoff: {})", t.handoff) };
+            println!("  - [{}] {} · {} {}{}", t.priority, t.project, short, t.title, handoff_note);
         }
         if eligible.len() > 10 {
             println!("  ... and {} more (run rattleproject next)", eligible.len() - 10);
@@ -1537,6 +1604,29 @@ fn cmd_doctor(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+fn cmd_path(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject path SELECTOR".to_string());
+    }
+    let entries = config::discover_projects(root, cfg, false)?;
+    let chosen = config::select_project(&entries, &args[0])?;
+    let (target_dir, _) = config::resolve_managed_target(chosen)?;
+    println!("{}", target_dir.display());
+    Ok(())
+}
+
+fn cmd_head(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 || args[0] == "-h" || args[0] == "--help" {
+        return Err("Use: rattleproject head SELECTOR".to_string());
+    }
+    let entries = config::discover_projects(root, cfg, false)?;
+    let chosen = config::select_project(&entries, &args[0])?;
+    let (target_dir, _) = config::resolve_managed_target(chosen)?;
+    let (_, head, _) = rt::fetch_verify(&target_dir)?;
+    println!("{}", head);
+    Ok(())
+}
+
 fn cmd_run(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
         return Err("Use: rattleproject run PROJECT [--] <rattletassk args...>".to_string());
@@ -1604,6 +1694,8 @@ fn run_main() -> Result<(), String> {
         "reviews" => cmd_reviews(&root, &cfg, rest),
         "find" => cmd_find(&root, &cfg, rest),
         "doctor" => cmd_doctor(&root, &cfg, rest),
+        "path" => cmd_path(&root, &cfg, rest),
+        "head" => cmd_head(&root, &cfg, rest),
         "run" => cmd_run(&root, &cfg, rest),
         _ => cmd_init(&root, &cfg, &raw[idx..]),
     }

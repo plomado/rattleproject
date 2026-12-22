@@ -95,6 +95,8 @@ Global options (before command): `--root DIR`, `-V`/`--version`, `-h`/`--help`.
 | `reviews [--json]` | All pending reviews across projects |
 | `find QUERY [--json] [--project SELECTOR]` | Search event text across all managed projects (parallel) |
 | `doctor [--json]` | Check `rattletassk` CLI, config, links, README task IDs, and log integrity |
+| `path SELECTOR` | Print the resolved target directory for a local or linked project |
+| `head SELECTOR` | Verify and print just the 64-char hex head for guarded `rattletassk --at` writes |
 | `run PROJECT [--] <args...>` | `chdir` + `exec` straight into `rattletassk` for a project (zero I/O wrapping) |
 
 ## Source layout

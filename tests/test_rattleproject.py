@@ -141,12 +141,17 @@ class ZeroConfigTests(unittest.TestCase):
         self.assertEqual(ok_b.returncode, 0, ok_b.stderr)
         beta = self.root / "ops/beta"
 
-        # Raise beta task priority to high, record a decision, and add a blocked task
+        # Raise beta task priority to high, add a handoff note, record a decision, and add a blocked task + review task
         b_tasks = json.loads(run_rt(beta, self.env, "list", "--json"))["tasks"]
         b_tid = b_tasks[0]["task"]
         worker = run_rt(beta, self.env, "worker", "tester")
         head = run_rt(beta, self.env, "verify").split()[2]
         run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "p1", "priority", b_tid, "high")
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "cb1", "claim", b_tid)
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "h1",
+               "handoff", b_tid, "Check TLS smoke test before closing.")
         head = run_rt(beta, self.env, "verify").split()[2]
         run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "d1",
                "decision", "Keep deployments automated.", "Manual steps introduce drift.")
@@ -157,38 +162,69 @@ class ZeroConfigTests(unittest.TestCase):
         head = run_rt(beta, self.env, "verify").split()[2]
         run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "b1",
                "block", held_tid, "Waiting on DNS window.")
+        head = run_rt(beta, self.env, "verify").split()[2]
+        c3 = json.loads(run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "c3",
+                               "create", "Audit rollback checklist", "Checklist reviewed by peer."))
+        rev_tid = c3["task"]
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "rq1", "require", rev_tid, "peer")
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "cl1", "claim", rev_tid)
+        head = run_rt(beta, self.env, "verify").split()[2]
+        run_rt(beta, self.env, "--agent", worker, "--at", head, "--request", "sb1",
+               "submit", rev_tid, "Verified rollback steps in staging sandbox.")
 
         # Verify single (fuzzy selector) & --all
         self.assertEqual(self.rp("verify", "alpha").returncode, 0)
         self.assertEqual(self.rp("--verify", "--all").returncode, 0)
+
+        # path and head helpers
+        p_out = self.rp("path", "beta")
+        self.assertEqual(p_out.returncode, 0, p_out.stderr)
+        self.assertEqual(Path(p_out.stdout.strip()).resolve(), beta.resolve())
+        h_out = self.rp("head", "beta")
+        self.assertEqual(h_out.returncode, 0, h_out.stderr)
+        self.assertEqual(len(h_out.stdout.strip()), 64)
+        self.assertEqual(h_out.stdout.strip(), run_rt(beta, self.env, "verify").split()[2])
 
         # Status JSON
         st = json.loads(self.rp("status", "--json").stdout)
         self.assertEqual(len(st["projects"]), 2)
         self.assertTrue(all(p["verified"] and not p["linked"] for p in st["projects"]))
 
-        # Global next ranks high-priority beta task BEFORE normal alpha task
+        # Global next ranks high-priority beta task BEFORE normal alpha task and surfaces handoff
+        nt_txt = self.rp("next")
+        self.assertIn("Check TLS smoke test before closing.", nt_txt.stdout)
         nt = json.loads(self.rp("next", "--json").stdout)
         self.assertEqual(nt["total"], 2)
         self.assertEqual(nt["ranked"][0]["project"], "ops/beta")
         self.assertEqual(nt["ranked"][0]["priority"], "high")
+        self.assertIn("Check TLS smoke test before closing.", nt["ranked"][0]["handoff"])
         self.assertEqual(nt["ranked"][1]["project"], "apps/alpha")
 
         # --priority and --project and --all filters
         hi = json.loads(self.rp("next", "--json", "--priority", "high").stdout)
         self.assertEqual(hi["total"], 1)
         all_t = json.loads(self.rp("next", "--json", "--all").stdout)
-        self.assertEqual(all_t["total"], 3)
+        self.assertEqual(all_t["total"], 4)
 
-        # Workspace brief (text + JSON)
+        # Workspace brief (text + enriched JSON)
         br = self.rp("brief")
         self.assertEqual(br.returncode, 0, br.stderr)
-        self.assertIn("Queue: 0 review · 0 claimed · 1 blocked · 2 eligible", br.stdout)
+        self.assertIn("Queue: 1 review · 0 claimed · 1 blocked · 2 eligible", br.stdout)
         self.assertIn("Waiting on DNS window.", br.stdout)
         self.assertIn("Keep deployments automated.", br.stdout)
+        self.assertIn("Check TLS smoke test before closing.", br.stdout)
         br_j = json.loads(self.rp("brief", "--json").stdout)
+        self.assertEqual(br_j["reviews"], 1)
         self.assertEqual(br_j["blocked"], 1)
         self.assertEqual(br_j["eligible"], 2)
+        self.assertEqual(len(br_j["pendingReviews"]), 1)
+        self.assertEqual(br_j["pendingReviews"][0]["reviewer"], "peer")
+        self.assertEqual(len(br_j["blockedTasks"]), 1)
+        self.assertEqual(len(br_j["latestDecisions"]), 1)
+        self.assertIn("Check TLS smoke test before closing.", br_j["topNext"][0]["handoff"])
+        self.assertTrue(all("goal" in w and "milestones" in w for w in br_j["workspace"]))
 
         # Single-project brief passthrough
         b_one = json.loads(self.rp("brief", "beta", "--json").stdout)
@@ -199,7 +235,8 @@ class ZeroConfigTests(unittest.TestCase):
         self.assertEqual(blk["total"], 1)
         self.assertEqual(blk["tasks"][0]["hold"], "Waiting on DNS window.")
         rev = json.loads(self.rp("reviews", "--json").stdout)
-        self.assertEqual(rev["total"], 0)
+        self.assertEqual(rev["total"], 1)
+        self.assertEqual(rev["tasks"][0]["reviewer"], "peer")
 
         # Cross-project find
         fd = json.loads(self.rp("find", "automated", "--json").stdout)
