@@ -776,11 +776,25 @@ class GoalEngineTests(unittest.TestCase):
         self.assertEqual(c3.returncode, 0, c3.stderr)
         c3_seq = int(c3.stdout.split()[1].lstrip("#"))
 
-        # Validation rejects blank text / blank why / bad kind / bad supersedes
+        # Validation rejects blank text / multi-line text / flag-like text / blank why / bad kind / bad or unknown supersedes
         self.assertNotEqual(self.rp("goal", "constraint", "conproj", "   ", "--why", "Reason.").returncode, 0)
+        self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Line1\nLine2", "--why", "Reason.").returncode, 0)
+        bad_flag = self.rp("goal", "constraint", "conproj", "--why", "Reason.")
+        self.assertNotEqual(bad_flag.returncode, 0)
+        self.assertIn("before options", bad_flag.stderr)
         self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Rule.", "--why", "  ").returncode, 0)
         self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Rule.", "--why", "Why.", "--kind", "bogus").returncode, 0)
         self.assertNotEqual(self.rp("goal", "constraint", "conproj", "Rule.", "--why", "Why.", "--supersedes", "0").returncode, 0)
+        bad_sup = self.rp("goal", "constraint", "conproj", "Rule.", "--why", "Why.", "--supersedes", "9999")
+        self.assertNotEqual(bad_sup.returncode, 0)
+        self.assertIn("not found", bad_sup.stderr)
+
+        # Record 5 more plain decisions (total 9 decisions > rattletassk brief's 6-decision cap)
+        # to verify cmd_brief still pins early active invariants (c2_seq, c3_seq) without truncation!
+        for idx in range(5):
+            h = run_rt(proj, self.env, "verify").split()[2]
+            run_rt(proj, self.env, "--agent", w, "--at", h, "--request", f"d.pad.{idx}",
+                   "decision", f"Minor formatting note {idx}.", "Non-critical preference.")
 
         # goal constraint lists only active (non-superseded) constraints
         cl_j = json.loads(self.rp("goal", "constraint", "conproj", "--json").stdout)
@@ -792,7 +806,7 @@ class GoalEngineTests(unittest.TestCase):
         self.assertIn("Never use third-party runtimes.", cl_txt)
         self.assertNotIn("Never use Python at runtime.", cl_txt)
 
-        # brief pins active constraints in text and JSON, excluding superseded invariant
+        # brief pins active constraints in text and JSON even with >6 decisions (and excludes superseded invariant)
         br_txt = self.rp("brief").stdout
         self.assertIn("Non-negotiable constraints (CRITICAL if violated)", br_txt)
         self.assertIn("Do not modify external repositories.", br_txt)
@@ -811,11 +825,12 @@ class GoalEngineTests(unittest.TestCase):
         gn_j = json.loads(self.rp("goal", "next", "conproj", "--json").stdout)
         self.assertEqual([c["seq"] for c in gn_j["constraints"]], [c2_seq, c3_seq])
 
-        # goal converge includes active invariants separately and annotates kind + critical on constraints
+        # goal converge separates active CRITICAL constraints (2) from superseded constraints (1) and plain decisions (6)
         cv_txt = self.rp("goal", "converge", "conproj").stdout
-        self.assertIn("Non-negotiable constraints (CRITICAL if violated)", cv_txt)
+        self.assertIn("Non-negotiable constraints (CRITICAL if violated) (2)", cv_txt)
+        self.assertIn("Superseded constraints (1)", cv_txt)
         self.assertIn(f"[superseded by #{c3_seq}]", cv_txt)
-        self.assertIn("Decisions (1)", cv_txt)
+        self.assertIn("Decisions (6)", cv_txt)
         cv_j = json.loads(self.rp("goal", "converge", "conproj", "--json").stdout)
         self.assertEqual([c["seq"] for c in cv_j["invariants"]], [c2_seq, c3_seq])
         by_seq = {c["seq"]: c for c in cv_j["constraints"]}

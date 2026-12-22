@@ -132,6 +132,23 @@ pub fn superseded_decisions(decisions: &[(u64, String)]) -> BTreeMap<u64, u64> {
     map
 }
 
+pub fn load_decisions(target_dir: &Path) -> Result<Vec<(u64, String)>, String> {
+    let raw = rt::rt(&["read"], Some(target_dir))?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev = json::parse(trimmed)
+            .map_err(|e| format!("Invalid JSONL event from rattletassk read: {}", e))?;
+        if json_str(&ev, "event") == "decision" {
+            out.push((json_u64(&ev, "seq"), json_str(&ev, "text").to_string()));
+        }
+    }
+    Ok(out)
+}
+
 fn active_constraints(g: &ProjectGraph) -> Vec<(u64, &'static str, String)> {
     let superseded = superseded_decisions(&g.decisions);
     let mut out = Vec::new();
@@ -1751,25 +1768,32 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     if !graph.project_goal.is_empty() {
         println!("  Purpose: {}", graph.project_goal);
     }
-    let mut tagged_constraints = Vec::new();
+    let mut active_tagged = Vec::new();
+    let mut superseded_tagged = Vec::new();
     let mut plain_decisions = Vec::new();
     for (seq, text) in &graph.decisions {
         if let Some((kind, body)) = parse_constraint(text) {
-            tagged_constraints.push((*seq, kind, body));
+            if let Some(by) = superseded.get(seq) {
+                superseded_tagged.push((*seq, kind, body, *by));
+            } else {
+                active_tagged.push((*seq, kind, body));
+            }
         } else {
             plain_decisions.push((*seq, text.as_str()));
         }
     }
-    println!("\nNon-negotiable constraints (CRITICAL if violated) ({})", tagged_constraints.len());
-    if tagged_constraints.is_empty() {
+    println!("\nNon-negotiable constraints (CRITICAL if violated) ({})", active_tagged.len());
+    if active_tagged.is_empty() {
         println!("  (none)");
     } else {
-        for (seq, kind, body) in &tagged_constraints {
-            let sup_note = match superseded.get(seq) {
-                Some(by) => format!(" [superseded by #{}]", by),
-                None => String::new(),
-            };
-            println!("  - [{}] #{}: {}{}", kind, seq, body, sup_note);
+        for (seq, kind, body) in &active_tagged {
+            println!("  - [{}] #{}: {}", kind, seq, body);
+        }
+    }
+    if !superseded_tagged.is_empty() {
+        println!("\nSuperseded constraints ({})", superseded_tagged.len());
+        for (seq, kind, body, by) in &superseded_tagged {
+            println!("  - [{}] #{}: {} [superseded by #{}]", kind, seq, body, by);
         }
     }
     println!("\nDecisions ({})", plain_decisions.len());
@@ -1869,9 +1893,12 @@ fn cmd_goal_constraint(root: &Path, cfg: &Config, args: &[String]) -> Result<(),
         return Ok(());
     }
 
+    if args[1].starts_with('-') {
+        return Err("Supply constraint TEXT before options. Use: rattleproject goal constraint SELECTOR TEXT --why TEXT [--kind K] [--supersedes SEQ] [--agent WORKER]".to_string());
+    }
     let text = args[1].trim();
-    if text.is_empty() {
-        return Err("Supply nonblank constraint TEXT.".to_string());
+    if text.is_empty() || config::has_control_chars(text) {
+        return Err("Supply one nonblank line for constraint TEXT (no newlines or control chars).".to_string());
     }
     let mut why: Option<String> = None;
     let mut kind = "invariant".to_string();
@@ -1913,6 +1940,12 @@ fn cmd_goal_constraint(root: &Path, cfg: &Config, args: &[String]) -> Result<(),
         None => why_raw.trim().to_string(),
     };
     let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
+    if let Some(sup_seq) = supersedes {
+        let graph = load_graph(&target_dir)?;
+        if !graph.decisions.iter().any(|(seq, _)| *seq == sup_seq) {
+            return Err(format!("Decision #{} not found in {}.", sup_seq, entry.rel));
+        }
+    }
     let worker = ensure_worker(&target_dir, agent.as_deref())?;
     let base = req_prefix();
     let (_, head_before, _) = rt::fetch_verify(&target_dir)?;
