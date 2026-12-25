@@ -371,18 +371,45 @@ class HardenedUxProfileTests(unittest.TestCase):
         self.assertIn("ux_review_unauthenticated", kinds_cr3)
 
     def test_nonstrict_cannot_bypass_required_or_corrupt_profile(self):
-        proj, goal_id, _, arts, _ = self.setup_full_passing("nonstrict")
+        proj, goal_id, _, arts, (_, hpk, _, _) = self.setup_full_passing("nonstrict")
+        base = self.rp("goal", "verify", "nonstrict", "--trust-human", hpk, "--json")
+        self.assertEqual(base.returncode, 0, base.stdout + base.stderr)
+        bj = json.loads(base.stdout)
+        self.assertFalse(bj["strict"])
+        self.assertTrue(bj["verified"])
+        self.assertEqual(bj["projects"][0]["gaps"], 0)
         self.assertEqual(self.rp("goal", "profile", "require", "nonstrict", "--profile", "ux/v1", "--agent", "planner-1").returncode, 0)
-        # Corrupt evidence file -> BOTH strict AND non-strict verify FAIL!
+        self.assertEqual(self.rp("goal", "verify", "nonstrict", "--trust-human", hpk).returncode, 0)
+        # Corrupt evidence file -> BOTH strict AND non-strict verify FAIL with exact gap!
         (proj / arts["shot"]).write_bytes(make_png(320, 200, (255, 0, 0, 255)))
-        self.assertNotEqual(self.rp("goal", "verify", "nonstrict", "--strict").returncode, 0)
-        self.assertNotEqual(self.rp("goal", "verify", "nonstrict").returncode, 0)
-        self.assertNotEqual(self.rp("goal", "verify", "nonstrict", "--require-profile", "ux/v1").returncode, 0)
-        # Unprofiled project with --require-profile fails even WITHOUT --strict!
-        self.init_project("omitted")
-        self.assertNotEqual(self.rp("goal", "verify", "omitted", "--require-profile", "ux/v1").returncode, 0)
-        kinds, _ = self.gap_kinds("omitted", "--require-profile", "ux/v1", strict=False)
-        self.assertIn("ux_profile_omitted", kinds)
+        self.assertNotEqual(self.rp("goal", "verify", "nonstrict", "--strict", "--trust-human", hpk).returncode, 0)
+        self.assertNotEqual(self.rp("goal", "verify", "nonstrict", "--trust-human", hpk).returncode, 0)
+        self.assertNotEqual(self.rp("goal", "verify", "nonstrict", "--require-profile", "ux/v1", "--trust-human", hpk).returncode, 0)
+        ns_kinds, ns_gaps = self.gap_kinds("nonstrict", "--trust-human", hpk, strict=False)
+        self.assertEqual(ns_kinds, {"ux_artifact_invalid"})
+        self.assertEqual(len(ns_gaps), 1)
+        # Passing legacy project with pinned authority fails --require-profile without --strict with exact gap!
+        om_proj, om_tid = self.init_project("omitted")
+        ohkey, ohpk, opkey, oppk = self.make_keys("omitted")
+        self.register_authority(om_proj, ohkey, ohpk, opkey, oppk)
+        om_gid = self.rp("goal", "add", "omitted", "Legacy goal", "--criteria", "Done cleanly.",
+                         "--reviewer", "ind-reviewer", "--key", opkey, "--agent", "planner-1").stdout.split()[2]
+        self.assertEqual(self.rp("goal", "wire", "omitted", om_gid, om_tid, "--key", opkey, "--agent", "planner-1").returncode, 0)
+        h = self.head(om_proj)
+        self.rt(om_proj, "--agent", "builder-1", "--at", h, "--request", "om.cl", "claim", om_tid)
+        h = self.head(om_proj)
+        self.rt(om_proj, "--agent", "builder-1", "--at", h, "--request", "om.co", "complete", om_tid, "Scaffold checked.", "Ready.")
+        h = self.head(om_proj)
+        self.rt(om_proj, "--agent", "builder-1", "--at", h, "--request", "om.gcl", "claim", om_gid)
+        h = self.head(om_proj)
+        self.rt(om_proj, "--agent", "builder-1", "--at", h, "--request", "om.gsb", "submit", om_gid, "Submitted legacy goal.")
+        h = self.head(om_proj)
+        self.rt(om_proj, "--by", "ind-reviewer", "--key", opkey, "--at", h, "--request", "om.gap", "approve", om_gid, "Approved legacy goal.")
+        self.assertEqual(self.rp("goal", "verify", "omitted", "--trust-human", ohpk).returncode, 0)
+        self.assertNotEqual(self.rp("goal", "verify", "omitted", "--require-profile", "ux/v1", "--trust-human", ohpk).returncode, 0)
+        kinds, om_gaps = self.gap_kinds("omitted", "--require-profile", "ux/v1", "--trust-human", ohpk, strict=False)
+        self.assertEqual(kinds, {"ux_profile_omitted"})
+        self.assertEqual(len(om_gaps), 1)
 
     def test_changed_build_bytes_same_label_fails(self):
         proj, _, _, arts, (_, hpk, _, _) = self.setup_full_passing("bound")
@@ -390,8 +417,9 @@ class HardenedUxProfileTests(unittest.TestCase):
         # Modify the bound build file without changing candidate label!
         arts["app"].write_text("tampered-build-bytes-same-label\n", encoding="utf-8")
         self.assertNotEqual(self.rp("goal", "verify", "bound", "--strict", "--trust-human", hpk).returncode, 0)
-        kinds, _ = self.gap_kinds("bound", "--trust-human", hpk)
-        self.assertIn("ux_candidate_modified", kinds)
+        kinds, gaps = self.gap_kinds("bound", "--trust-human", hpk)
+        self.assertEqual(kinds, {"ux_candidate_modified"})
+        self.assertEqual(len(gaps), 1)
 
     def test_stale_review_after_replacing_impl_same_candidate(self):
         proj, goal_id, gates, arts, (hkey, hpk, pkey, ppk) = self.setup_full_passing("stale")
@@ -461,13 +489,14 @@ class HardenedUxProfileTests(unittest.TestCase):
 
     def test_profile_rebind_amend_and_reordered_gates(self):
         proj, goal_id, gates, arts, (hkey, hpk, pkey, ppk) = self.setup_full_passing("rebind")
+        self.assertEqual(self.rp("goal", "verify", "rebind", "--strict", "--trust-human", hpk).returncode, 0)
         # Re-applying profile refused by CLI!
         self.assertNotEqual(self.rp(
             "goal", "profile", "apply", "rebind", goal_id, "--profile", "ux/v1",
             "--candidate", "cand-a@r2", "--manifest", arts["manifest"],
             "--reviewer", "ind-reviewer", "--user", "owner-daniel", "--key", pkey, "--agent", "planner-1",
         ).returncode, 0)
-        # Direct rebinding decision caught by replay!
+        # Direct rebinding decision caught by replay with exact isolated gap!
         h = self.head(proj)
         fake_dec = (
             f"[profile:ux/v1] goal={goal_id} candidate=cand-a@r9 manifest=file:{arts['manifest']}#sha256:{sha256_file(proj/arts['manifest'])} "
@@ -475,11 +504,13 @@ class HardenedUxProfileTests(unittest.TestCase):
             f"human_acceptance={gates['human-acceptance']} cold_run={gates['cold-run']} shipment={gates['shipment']}"
         )
         self.rt(proj, "--agent", "planner-1", "--at", h, "--request", "reb.1", "decision", fake_dec, "Attempting silent rebind.")
-        kinds, _ = self.gap_kinds("rebind")
-        self.assertIn("ux_profile_rebound", kinds)
+        kinds, reb_gaps = self.gap_kinds("rebind", "--trust-human", hpk)
+        self.assertEqual(kinds, {"ux_profile_rebound"})
+        self.assertEqual(len(reb_gaps), 1)
 
         # Audited amendment on clean project requires downstream human re-acknowledgment!
-        proj2, g2, _, arts2, (_, _, pkey2, _) = self.setup_full_passing("amend")
+        proj2, g2, _, arts2, (_, hpk2, pkey2, _) = self.setup_full_passing("amend")
+        self.assertEqual(self.rp("goal", "verify", "amend", "--strict", "--trust-human", hpk2).returncode, 0)
         show = json.loads(self.rp("goal", "profile", "show", "amend", "--json").stdout)
         pseq = show["profiles"]["active"][0]["profileSeq"]
         arts2b = self.write_manifest_and_artifacts(proj2, "v2")
@@ -489,17 +520,19 @@ class HardenedUxProfileTests(unittest.TestCase):
             "--reason", "Audited manifest amendment for v2 build.", "--agent", "planner-1",
         )
         self.assertEqual(am.returncode, 0, am.stderr)
-        kinds_a, _ = self.gap_kinds("amend")
-        self.assertIn("ux_amendment_unacknowledged", kinds_a)
+        kinds_a, _ = self.gap_kinds("amend", "--trust-human", hpk2)
+        self.assertEqual(kinds_a, {"ux_amendment_unacknowledged", "ux_stale_candidate"})
 
-        # Unlinking ordering edge G3->G2 fails with ux_gate_order_invalid!
-        proj3, g3, gates3, _, (_, _, pkey3, _) = self.setup_full_passing("order")
+        # Unlinking ordering edge G3->G2 fails with ux_gate_order_invalid (no trust-unpinned masking)!
+        proj3, g3, gates3, _, (_, hpk3, pkey3, _) = self.setup_full_passing("order")
+        self.assertEqual(self.rp("goal", "verify", "order", "--strict", "--trust-human", hpk3).returncode, 0)
         h = self.head(proj3)
         self.rt(proj3, "--by", "planner-1", "--at", h, "--request", "re.g3", "reopen", gates3["independent-review"], "Reopen to tamper chain.")
         h = self.head(proj3)
         self.rt(proj3, "--by", "planner-1", "--key", pkey3, "--at", h, "--request", "un.g3", "unneed", gates3["independent-review"], gates3["implementation"])
-        kinds_o, _ = self.gap_kinds("order")
+        kinds_o, _ = self.gap_kinds("order", "--trust-human", hpk3)
         self.assertIn("ux_gate_order_invalid", kinds_o)
+        self.assertNotIn("ux_human_trust_unpinned", kinds_o)
 
     def test_auth_separation_reviewer_built_task_and_same_roles(self):
         # Reviewer == User rejected!
@@ -532,15 +565,16 @@ class HardenedUxProfileTests(unittest.TestCase):
         self.assertIn("ux_review_unauthenticated", kinds_u)
 
         # Reviewer participating in an ordinary app-building task fails independence!
-        proj2, g2, gates2, _, _ = self.setup_full_passing("revbuilt")
+        proj2, g2, gates2, _, (_, hpk2, _, _) = self.setup_full_passing("revbuilt")
+        self.assertEqual(self.rp("goal", "verify", "revbuilt", "--strict", "--trust-human", hpk2).returncode, 0)
         h = self.head(proj2)
         ord_tid = json.loads(self.rt(proj2, "--agent", "planner-1", "--at", h, "--request", "ord.c", "create", "Ordinary app task", "App code built.").stdout)["task"]
         h = self.head(proj2)
         self.rt(proj2, "--agent", "ind-reviewer", "--at", h, "--request", "ord.cl", "claim", ord_tid)
         h = self.head(proj2)
         self.rt(proj2, "--agent", "ind-reviewer", "--at", h, "--request", "ord.co", "complete", ord_tid, "Edited app code.", "App code updated.")
-        kinds_rb, _ = self.gap_kinds("revbuilt")
-        self.assertIn("ux_review_not_independent", kinds_rb)
+        kinds_rb, _ = self.gap_kinds("revbuilt", "--trust-human", hpk2)
+        self.assertEqual(kinds_rb, {"ux_review_not_independent"})
 
     def test_empty_workspace_standards_done_undecomposed_and_compact_ids(self):
         # Empty workspace fails goal verify!
@@ -548,13 +582,37 @@ class HardenedUxProfileTests(unittest.TestCase):
         empty.mkdir()
         self.assertNotEqual(self.rp("--root", str(empty), "goal", "verify", "--all").returncode, 0)
 
-        # Standards error & --require-standards fail goal verify!
-        proj_s, g_s, _, _, _ = self.setup_full_passing("stdtest")
-        self.assertNotEqual(self.rp("goal", "verify", "stdtest", "--strict", "--require-standards").returncode, 0)
-        (self.root / "standards").mkdir(exist_ok=True)
+        # Pinned passing standards baseline, then isolated standards_error and missing_standards gaps!
+        proj_s, g_s, _, _, (_, hpk_s, _, _) = self.setup_full_passing("stdtest")
+        self.assertEqual(self.rp(
+            "standards", "add", "STD-001", "Verify observable evidence",
+            "--rule", "Require concrete artifacts for every completed gate.",
+            "--enforce", "Run rattleproject goal verify --strict --require-standards.",
+            "--why", "Prevent unverified completions.", "--severity", "critical", "--scope", "all",
+        ).returncode, 0)
+        self.assertEqual(self.rp(
+            "goal", "verify", "stdtest", "--strict", "--trust-human", hpk_s, "--require-standards",
+        ).returncode, 0)
         (self.root / "standards/bad.md").write_text("not frontmatter\n", encoding="utf-8")
-        self.assertNotEqual(self.rp("goal", "verify", "stdtest", "--strict").returncode, 0)
+        self.assertNotEqual(self.rp("goal", "verify", "stdtest", "--strict", "--trust-human", hpk_s).returncode, 0)
+        se_kinds, se_gaps = self.gap_kinds("stdtest", "--trust-human", hpk_s)
+        self.assertEqual(se_kinds, {"standards_error"})
+        self.assertEqual(len(se_gaps), 1)
         (self.root / "standards/bad.md").unlink()
+        self.assertEqual(self.rp(
+            "goal", "verify", "stdtest", "--strict", "--trust-human", hpk_s, "--require-standards",
+        ).returncode, 0)
+        self.assertEqual(self.rp(
+            "standards", "update", "STD-001", "--status", "deprecated",
+            "--note", "Isolate missing_standards check.",
+        ).returncode, 0)
+        self.assertEqual(self.rp("goal", "verify", "stdtest", "--strict", "--trust-human", hpk_s).returncode, 0)
+        self.assertNotEqual(self.rp(
+            "goal", "verify", "stdtest", "--strict", "--trust-human", hpk_s, "--require-standards",
+        ).returncode, 0)
+        ms_kinds, ms_gaps = self.gap_kinds("stdtest", "--trust-human", hpk_s, "--require-standards")
+        self.assertEqual(ms_kinds, {"missing_standards"})
+        self.assertEqual(len(ms_gaps), 1)
 
         # Done undecomposed milestone fails strict verify with undecomposed_goal!
         proj_u, _ = self.init_project("undecomp")

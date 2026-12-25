@@ -1423,7 +1423,28 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
             }
             gap_lists.push(gaps);
         } else {
-            gap_lists.push(Vec::new());
+            let msg = lg.error.as_deref().unwrap_or("unknown").to_string();
+            let load_gap = Gap {
+                kind: "load_error".to_string(),
+                task: String::new(),
+                parent: String::new(),
+                detail: msg.clone(),
+            };
+            total_gaps += 1;
+            if f.as_json {
+                json_rows.push(Value::Obj(vec![
+                    ("project".to_string(), Value::Str(lg.entry.rel.clone())),
+                    ("error".to_string(), Value::Str(msg)),
+                    ("count".to_string(), Value::Int(1)),
+                    ("gaps".to_string(), Value::Arr(vec![Value::Obj(vec![
+                        ("kind".to_string(), Value::Str(load_gap.kind.clone())),
+                        ("task".to_string(), Value::Str(String::new())),
+                        ("parent".to_string(), Value::Str(String::new())),
+                        ("detail".to_string(), Value::Str(load_gap.detail.clone())),
+                    ])])),
+                ]));
+            }
+            gap_lists.push(vec![load_gap]);
         }
     }
     if f.as_json {
@@ -1479,6 +1500,7 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
                 ("failed".to_string(), Value::Int(1)),
                 ("verificationScope".to_string(), Value::Str(profile::SCOPE_NOTE.to_string())),
                 ("subjectiveUxEvaluated".to_string(), Value::Bool(false)),
+                ("executableProvenanceVerified".to_string(), Value::Bool(false)),
                 ("humanAuthorization".to_string(), Value::Str("not_applicable".to_string())),
                 ("error".to_string(), Value::Str("No managed Rattletassk projects found in workspace.".to_string())),
                 ("projects".to_string(), Value::Arr(Vec::new())),
@@ -1565,12 +1587,13 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
             ("failed".to_string(), Value::Int(failed as i64)),
             ("verificationScope".to_string(), Value::Str(profile::SCOPE_NOTE.to_string())),
             ("subjectiveUxEvaluated".to_string(), Value::Bool(false)),
+            ("executableProvenanceVerified".to_string(), Value::Bool(false)),
             ("humanAuthorization".to_string(), Value::Str(overall_auth.to_string())),
             ("projects".to_string(), Value::Arr(rows)),
         ]);
         println!("{}", json::to_json_pretty(&doc));
     } else if failed == 0 {
-        println!("Note: scope={}; subjectiveUxEvaluated=false; humanAuthorization={}.", profile::SCOPE_NOTE, overall_auth);
+        println!("Note: scope={}; subjectiveUxEvaluated=false; executableProvenanceVerified=false; humanAuthorization={}.", profile::SCOPE_NOTE, overall_auth);
     }
     if failed > 0 {
         return Err(format!("{} project(s) not goal-verified.", failed));

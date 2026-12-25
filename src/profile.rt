@@ -486,6 +486,24 @@ fn builder_actors(g: &ProjectGraph, p: &UxProfile) -> BTreeSet<String> {
     b
 }
 
+// Track any Ed25519 signer pubkeys that signed builder events (excluding legitimate
+// planner milestone/needs/require governance ops). Unsigned builder events rely on
+// external key custody and a pinned human trust anchor.
+fn builder_signer_pks(g: &ProjectGraph, p: &UxProfile) -> BTreeSet<String> {
+    let exempt: BTreeSet<&str> = [p.goal_id.as_str(), p.gates[2].as_str(), p.gates[3].as_str(), p.gates[4].as_str(), p.gates[5].as_str()].into_iter().collect();
+    let mut pks = BTreeSet::new();
+    for ev in &g.events {
+        if ev.task.is_empty() || ev.sig_pk.is_empty() { continue; }
+        let is_build_task = !exempt.contains(ev.task.as_str());
+        if (is_build_task && matches!(ev.op.as_str(), "claim"|"update"|"submit"|"complete"|"approve"))
+            || matches!(ev.op.as_str(), "submit"|"complete")
+        {
+            pks.insert(ev.sig_pk.clone());
+        }
+    }
+    pks
+}
+
 pub fn validate_project_profiles(g: &ProjectGraph, cli_req: &[String], trust_human: Option<&str>, gaps: &mut Vec<Gap>) {
     let parsed = parse_profiles(g);
     let mut req = parsed.required.clone();
@@ -638,6 +656,7 @@ fn validate_one(g: &ProjectGraph, parsed: &ParsedProfiles, p: &UxProfile, trust_
     }
 
     let builders = builder_actors(g, p);
+    let builder_pks = builder_signer_pks(g, p);
     let done_seq = |i: usize| g.nodes.get(&p.gates[i]).map(|n| n.done_seq).unwrap_or(0);
     for i in 1..6 {
         let (prev_s, cur_s) = (done_seq(i - 1), done_seq(i));
@@ -714,7 +733,11 @@ fn validate_one(g: &ProjectGraph, parsed: &ParsedProfiles, p: &UxProfile, trust_
     if let Some(gn) = g.nodes.get(&p.gates[2]) {
         rev_actor = gn.approved_by.clone();
         rev_pk = gn.approved_sig_pk.clone();
-        if gn.approved_by.is_empty() || builders.contains(&gn.approved_by) || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer) {
+        if gn.approved_by.is_empty()
+            || builders.contains(&gn.approved_by)
+            || (!gn.approved_sig_pk.is_empty() && builder_pks.contains(&gn.approved_sig_pk))
+            || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer)
+        {
             indep_ok = false; push_gap(gaps, "ux_review_not_independent", &gn.id, &p.goal_id, "Reviewer is missing, mismatched, or participated in building tasks.".into());
         }
         if gn.approved_sig_role != "planner" || !parsed.planners.contains(&gn.approved_sig_pk) || gn.approved_sig_pk == parsed.human_key {
@@ -748,7 +771,11 @@ fn validate_one(g: &ProjectGraph, parsed: &ParsedProfiles, p: &UxProfile, trust_
     if let Some(gn) = g.nodes.get(&p.gates[3]) {
         usr_actor = gn.approved_by.clone();
         usr_pk = gn.approved_sig_pk.clone();
-        if gn.approved_by.is_empty() || builders.contains(&gn.approved_by) || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer) {
+        if gn.approved_by.is_empty()
+            || builders.contains(&gn.approved_by)
+            || (!gn.approved_sig_pk.is_empty() && builder_pks.contains(&gn.approved_sig_pk))
+            || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer)
+        {
             indep_ok = false; push_gap(gaps, "ux_verdict_not_independent", &gn.id, &p.goal_id, "Human acceptance actor missing, mismatched, or participated in building tasks.".into());
         }
         if gn.approved_sig_role != "human" || parsed.human_key.is_empty() || gn.approved_sig_pk != parsed.human_key {
@@ -807,7 +834,11 @@ fn validate_one(g: &ProjectGraph, parsed: &ParsedProfiles, p: &UxProfile, trust_
 
     // G6: shipment (human-signed acknowledgment bound to cold-run)
     if let Some(gn) = g.nodes.get(&p.gates[5]) {
-        if gn.approved_by.is_empty() || builders.contains(&gn.approved_by) || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer) {
+        if gn.approved_by.is_empty()
+            || builders.contains(&gn.approved_by)
+            || (!gn.approved_sig_pk.is_empty() && builder_pks.contains(&gn.approved_sig_pk))
+            || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer)
+        {
             indep_ok = false; push_gap(gaps, "ux_verdict_not_independent", &gn.id, &p.goal_id, "Shipment actor missing, mismatched, or participated in building.".into());
         }
         if gn.approved_sig_role != "human" || parsed.human_key.is_empty() || gn.approved_sig_pk != parsed.human_key {
@@ -839,7 +870,10 @@ fn validate_one(g: &ProjectGraph, parsed: &ParsedProfiles, p: &UxProfile, trust_
         if !gsig_ok {
             auth_ok = false; push_gap(gaps, "ux_review_unauthenticated", &p.goal_id, "", "Root goal approval requires verified planner or human Ed25519 signature.".into());
         }
-        if goal_n.approved_by.is_empty() || builders.contains(&goal_n.approved_by) {
+        if goal_n.approved_by.is_empty()
+            || builders.contains(&goal_n.approved_by)
+            || (!goal_n.approved_sig_pk.is_empty() && builder_pks.contains(&goal_n.approved_sig_pk))
+        {
             indep_ok = false; push_gap(gaps, "ux_review_not_independent", &p.goal_id, "", "Root goal approver participated in building.".into());
         }
         if goal_n.done_seq < p.candidate_seq || goal_n.done_seq < p.profile_seq || goal_n.done_seq < done_seq(5) {
@@ -870,6 +904,8 @@ pub fn profiles_to_json(g: &ProjectGraph) -> Value {
     }).collect();
     Value::Obj(vec![
         ("verificationScope".into(), Value::Str(SCOPE_NOTE.into())),
+        ("executableProvenanceVerified".into(), Value::Bool(false)),
+        ("builderAliasLimit".into(), Value::Str("unsigned_builder_events_rely_on_key_custody_and_pinned_human_trust_anchor".into())),
         ("humanAuthoritySet".into(), Value::Bool(!parsed.human_key.is_empty())),
         ("planners".into(), Value::Int(parsed.planners.len() as i64)),
         ("required".into(), Value::Arr(parsed.required.iter().map(|s| Value::Str(s.clone())).collect())),
@@ -984,7 +1020,7 @@ fn decide_signed_gate(
 
 pub fn cmd_profile(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        println!("rattleproject goal profile — built-in ux/v1 profile\n  list\n  show SELECTOR [--json]\n  require SELECTOR --profile ux/v1 [--why TEXT] [--agent W]\n  apply SELECTOR GOAL_ID --profile ux/v1 --candidate ID@REV --manifest REL --reviewer ACTOR --user ACTOR [--key F|--sig PK:SIG] [--agent W]\n  candidate SELECTOR GOAL_ID --candidate ID@REV --manifest REL --reason TEXT [--key F|--sig PK:SIG] [--agent W]\n  amend SELECTOR GOAL_ID --supersedes SEQ --candidate ID@REV --manifest REL --reason TEXT [--key F|--sig PK:SIG] [--agent W]");
+        println!("rattleproject goal profile — built-in ux/v1 profile\n  list\n  show SELECTOR [--json]\n  require SELECTOR --profile ux/v1 [--why TEXT] [--agent W]\n  apply SELECTOR GOAL_ID --profile ux/v1 --candidate ID@REV --manifest REL --reviewer ACTOR --user ACTOR [--key F|--sig PK:SIG] [--agent W]\n  candidate SELECTOR GOAL_ID --candidate ID@REV --manifest REL --reason TEXT [--agent W]\n  amend SELECTOR GOAL_ID --supersedes SEQ --candidate ID@REV --manifest REL --reason TEXT [--agent W]");
         return Ok(());
     }
     match args[0].as_str() {
@@ -1077,14 +1113,13 @@ pub fn cmd_profile(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
         "candidate" | "amend" => {
             let is_amend = args[0] == "amend";
             if args.len() < 3 { return Err("Missing SELECTOR GOAL_ID.".into()); }
-            let vals: &[&str] = if is_amend { &["--supersedes","--candidate","--manifest","--reason","--key","--sig","--agent"] }
-                                else { &["--candidate","--manifest","--reason","--key","--sig","--agent"] };
+            let vals: &[&str] = if is_amend { &["--supersedes","--candidate","--manifest","--reason","--agent"] }
+                                else { &["--candidate","--manifest","--reason","--agent"] };
             let (m, _) = parse_opts(&args[3..], vals, &[])?;
             let cand = need(&m, "--candidate")?;
             if !valid_cand(cand) { return Err("Invalid --candidate ID@REV.".into()); }
             let reason = need(&m, "--reason")?;
             if reason.trim().is_empty() || config::has_control_chars(reason) { return Err("Invalid --reason.".into()); }
-            let auth = auth_prefix(&m)?;
             let (entry, dir) = goal::resolve_target_dir(root, cfg, &args[1])?;
             let (man_spec, _, _) = hash_file(&dir, need(&m, "--manifest")?, false)?;
             validate_manifest(&dir, &man_spec)?;

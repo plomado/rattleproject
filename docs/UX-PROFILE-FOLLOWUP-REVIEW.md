@@ -1,0 +1,5 @@
+# UX profile follow-up review
+
+A synthetic, isolated full suite passed 29/29 on the independently tested candidate binary. A separate source review approved this change for review-branch consideration only. Tests establish pinned passing baselines, isolated negative gaps, ordered evidence recovery, immutable manifest binding, torn-tail repair and idempotent replay. Failed graph loads now surface a counted load_error. A signed builder-key check supplements names; the profile reports the unsigned-builder-alias limitation.
+
+Verification is structural and cryptographic only: it does not establish actual human usability, human authorization beyond key possession, independent human authorship, standards compliance, executable provenance, cold execution or shipment. Unsigned ordinary builder events require external key custody and a protected pinned trust anchor. Manifest-listed files are not proof of the executed program. A real process-kill multi-write interruption remains unverified. Do not treat this review branch or synthetic evidence as a production release or a human verdict.
