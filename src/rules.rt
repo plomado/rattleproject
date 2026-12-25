@@ -149,3 +149,59 @@ pub fn criteria_gap(strict: bool, has_criteria: bool) -> bool
         false
     }
 }
+
+#[total]
+pub fn done_goal_strict_ok(
+    strict: bool,
+    has_criteria: bool,
+    has_prereqs: bool,
+    has_evidence: bool,
+    independent_approval: bool,
+) -> bool
+    ensures { strict ≡ false → result ≡ true }
+    ensures { strict ≡ true → (result ≡ true ↔ (has_criteria ≡ true × has_prereqs ≡ true × has_evidence ≡ true × independent_approval ≡ true)) }
+{
+    if !strict {
+        true
+    } else if !has_criteria {
+        false
+    } else if !has_prereqs {
+        false
+    } else if !has_evidence {
+        false
+    } else {
+        independent_approval
+    }
+}
+
+#[total]
+pub fn ux_profile_verified(
+    profile_active: bool,
+    gates_ordered_ok: bool,
+    manifest_ok: bool,
+    evidence_valid: bool,
+    independent_ok: bool,
+    auth_ok: bool,
+    candidate_current: bool,
+    verdict_ok: bool,
+) -> bool
+    ensures { profile_active ≡ false → result ≡ true }
+{
+    if !profile_active {
+        true
+    } else if !gates_ordered_ok {
+        false
+    } else if !manifest_ok {
+        false
+    } else if !evidence_valid {
+        false
+    } else if !independent_ok {
+        false
+    } else if !auth_ok {
+        false
+    } else if !candidate_current {
+        false
+    } else {
+        verdict_ok
+    }
+}

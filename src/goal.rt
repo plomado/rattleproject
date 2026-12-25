@@ -4,6 +4,7 @@
 
 use crate::config::{self, Config, ProjectEntry};
 use crate::json::{self, Value};
+use crate::profile;
 use crate::rt;
 use crate::rules;
 use crate::standards;
@@ -13,31 +14,54 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
-struct Node {
-    id: String,
-    title: String,
-    acceptance: String,
-    milestone: bool,
-    done: bool,
-    owner: String,
-    reviewer: String,
-    submitted: u64,
-    submission: String,
-    priority: String,
-    hold: String,
-    handoff: String,
-    needs: Vec<String>,
-    invalidated_by: u64,
-    created: u64,
-    last: u64,
+pub(crate) struct RawEvent {
+    pub(crate) seq: u64,
+    pub(crate) op: String,
+    pub(crate) by: String,
+    pub(crate) task: String,
+    pub(crate) text: String,
+    #[allow(dead_code)]
+    pub(crate) id: String,
+    #[allow(dead_code)]
+    pub(crate) sig_role: String,
+    #[allow(dead_code)]
+    pub(crate) sig_pk: String,
 }
 
 #[derive(Clone, Debug)]
-struct Gap {
-    kind: String,
-    task: String,
-    parent: String,
-    detail: String,
+pub(crate) struct Node {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) acceptance: String,
+    pub(crate) milestone: bool,
+    pub(crate) done: bool,
+    pub(crate) owner: String,
+    pub(crate) reviewer: String,
+    pub(crate) submitted: u64,
+    pub(crate) submitted_by: String,
+    pub(crate) completed_by: String,
+    pub(crate) approved_by: String,
+    pub(crate) approved_sig_role: String,
+    pub(crate) approved_sig_pk: String,
+    pub(crate) done_seq: u64,
+    pub(crate) last_reopen_seq: u64,
+    pub(crate) last_return_seq: u64,
+    pub(crate) submission: String,
+    pub(crate) priority: String,
+    pub(crate) hold: String,
+    pub(crate) handoff: String,
+    pub(crate) needs: Vec<String>,
+    pub(crate) invalidated_by: u64,
+    pub(crate) created: u64,
+    pub(crate) last: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Gap {
+    pub(crate) kind: String,
+    pub(crate) task: String,
+    pub(crate) parent: String,
+    pub(crate) detail: String,
 }
 
 #[derive(Clone, Debug)]
@@ -54,11 +78,13 @@ struct GoalAction {
 }
 
 #[derive(Clone, Debug)]
-struct ProjectGraph {
-    head: String,
-    project_goal: String,
-    total_events: u64,
-    nodes: BTreeMap<String, Node>,
+pub(crate) struct ProjectGraph {
+    pub(crate) target_dir: PathBuf,
+    pub(crate) events: Vec<RawEvent>,
+    pub(crate) head: String,
+    pub(crate) project_goal: String,
+    pub(crate) total_events: u64,
+    pub(crate) nodes: BTreeMap<String, Node>,
     created_count: u64,
     completed_count: u64,
     reopened_count: u64,
@@ -73,6 +99,10 @@ struct ProjectGraph {
 }
 
 const DEFAULT_MAX_CORRECTIVE: u64 = 3;
+
+pub(crate) fn is_parked_hold(hold: &str) -> bool {
+    parked_disposition(hold).is_some()
+}
 
 fn parked_disposition(hold: &str) -> Option<(&'static str, &str)> {
     for (kind, prefix) in [
@@ -284,6 +314,12 @@ impl ProjectGraph {
             if let Some(n) = self.nodes.get_mut(&id) {
                 n.done = false;
                 n.submitted = 0;
+                n.submitted_by.clear();
+                n.completed_by.clear();
+                n.approved_by.clear();
+                n.approved_sig_role.clear();
+                n.approved_sig_pk.clear();
+                n.done_seq = 0;
                 n.submission.clear();
                 n.last = seq;
                 n.invalidated_by = seq;
@@ -291,7 +327,7 @@ impl ProjectGraph {
         }
     }
 
-    fn root_goals(&self) -> Vec<&Node> {
+    pub(crate) fn root_goals(&self) -> Vec<&Node> {
         let mut required_by_milestone = BTreeSet::new();
         for n in self.nodes.values() {
             if n.milestone {
@@ -337,7 +373,14 @@ impl ProjectGraph {
         seen
     }
 
-    fn resolve_id(&self, prefix: &str) -> Result<String, String> {
+    pub(crate) fn resolve_id(&self, prefix: &str) -> Result<String, String> {
+        if prefix.len() == 22 {
+            if let Some(hex32) = decode_compact_id16(prefix) {
+                if self.nodes.contains_key(&hex32) {
+                    return Ok(hex32);
+                }
+            }
+        }
         if prefix.len() < 3 {
             return Err("Give at least 3 task/goal ID characters.".to_string());
         }
@@ -355,6 +398,53 @@ impl ProjectGraph {
         }
         Ok(matches[0].to_string())
     }
+}
+
+pub(crate) fn strip_sig(text: &str) -> (&str, Option<(&str, &str, &str)>) {
+    if let Some((body, tail)) = text.rsplit_once("\nSig: ") {
+        let mut parts = tail.split(':');
+        if let (Some(role), Some(pk), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if !role.is_empty() && !pk.is_empty() && !sig.is_empty() {
+                return (body, Some((role, pk, sig)));
+            }
+        }
+    }
+    (text, None)
+}
+
+fn decode_compact_id16(s: &str) -> Option<String> {
+    if s.len() != 22 {
+        return None;
+    }
+    let mut bits = 0u32;
+    let mut n = 0u32;
+    let mut out = Vec::with_capacity(16);
+    for c in s.bytes() {
+        let d = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(d);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    if out.len() != 16 || bits & ((1 << n) - 1) != 0 {
+        return None;
+    }
+    let mut hex = String::with_capacity(32);
+    for b in out {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    Some(hex)
 }
 
 fn prio_ord(p: &str) -> u8 {
@@ -381,9 +471,18 @@ fn json_u64(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64
 }
 
-fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
-    let raw = rt::rt(&["read"], Some(target_dir))?;
+pub(crate) fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
+    load_graph_with_trust(target_dir, None)
+}
+
+pub(crate) fn load_graph_with_trust(
+    target_dir: &Path,
+    trust_human: Option<&str>,
+) -> Result<ProjectGraph, String> {
+    let raw = rt::read_with_trust(target_dir, trust_human)?;
     let mut g = ProjectGraph {
+        target_dir: target_dir.to_path_buf(),
+        events: Vec::new(),
         head: "root".to_string(),
         project_goal: String::new(),
         total_events: 0,
@@ -414,18 +513,33 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
         let task = json_str(&ev, "task");
         let text = json_str(&ev, "text");
         let id = json_str(&ev, "id");
+        let (clean_text, sig_opt) = strip_sig(text);
+        let (sig_role, sig_pk) = match sig_opt {
+            Some((r, pk, _)) => (r.to_string(), pk.to_string()),
+            None => (String::new(), String::new()),
+        };
         g.total_events = seq;
         g.head = id.to_string();
+        g.events.push(RawEvent {
+            seq,
+            op: op.to_string(),
+            by: by.to_string(),
+            task: task.to_string(),
+            text: text.to_string(),
+            id: id.to_string(),
+            sig_role: sig_role.clone(),
+            sig_pk: sig_pk.clone(),
+        });
 
         match op {
             "goal" => {
-                g.project_goal = first_line(text).to_string();
+                g.project_goal = first_line(clean_text).to_string();
             }
             "decision" => {
-                g.decisions.push((seq, text.to_string()));
+                g.decisions.push((seq, clean_text.to_string()));
             }
             "create" | "milestone" => {
-                let (title, acceptance) = split_title_acceptance(text);
+                let (title, acceptance) = split_title_acceptance(clean_text);
                 g.nodes.insert(
                     task.to_string(),
                     Node {
@@ -437,6 +551,14 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
                         owner: String::new(),
                         reviewer: String::new(),
                         submitted: 0,
+                        submitted_by: String::new(),
+                        completed_by: String::new(),
+                        approved_by: String::new(),
+                        approved_sig_role: String::new(),
+                        approved_sig_pk: String::new(),
+                        done_seq: 0,
+                        last_reopen_seq: 0,
+                        last_return_seq: 0,
                         submission: String::new(),
                         priority: "normal".to_string(),
                         hold: String::new(),
@@ -452,27 +574,27 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
             }
             "needs" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    if !n.needs.iter().any(|x| x == text) {
-                        n.needs.push(text.to_string());
+                    if !n.needs.iter().any(|x| x == clean_text) {
+                        n.needs.push(clean_text.to_string());
                     }
                     n.last = seq;
                 }
             }
             "unneed" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    n.needs.retain(|x| x != text);
+                    n.needs.retain(|x| x != clean_text);
                     n.last = seq;
                 }
             }
             "priority" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    n.priority = text.to_string();
+                    n.priority = clean_text.to_string();
                     n.last = seq;
                 }
             }
             "block" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    n.hold = first_line(text).to_string();
+                    n.hold = first_line(clean_text).to_string();
                     n.last = seq;
                 }
             }
@@ -484,21 +606,22 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
             }
             "handoff" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    n.handoff = format!("#{} {}  {}", seq, by, first_line(text));
+                    n.handoff = format!("#{} {}  {}", seq, by, first_line(clean_text));
                     n.owner.clear();
                     n.last = seq;
                 }
             }
             "require" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    n.reviewer = text.to_string();
+                    n.reviewer = clean_text.to_string();
                     n.last = seq;
                 }
             }
             "submit" => {
                 if let Some(n) = g.nodes.get_mut(task) {
-                    n.submission = first_line(text).to_string();
+                    n.submission = first_line(clean_text).to_string();
                     n.submitted = seq;
+                    n.submitted_by = by.to_string();
                     n.last = seq;
                 }
             }
@@ -507,12 +630,17 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
                     n.submitted = 0;
                     n.submission.clear();
                     n.done = true;
+                    n.approved_by = by.to_string();
+                    n.approved_sig_role = sig_role;
+                    n.approved_sig_pk = sig_pk;
+                    n.completed_by.clear();
+                    n.done_seq = seq;
                     n.owner.clear();
                     n.handoff.clear();
                     n.invalidated_by = 0;
                     n.last = seq;
                 }
-                g.completed_evidence.insert(task.to_string(), text.to_string());
+                g.completed_evidence.insert(task.to_string(), clean_text.to_string());
                 g.completed_count += 1;
                 lifecycle.push("complete");
             }
@@ -520,6 +648,7 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
                 if let Some(n) = g.nodes.get_mut(task) {
                     n.submitted = 0;
                     n.submission.clear();
+                    n.last_return_seq = seq;
                     n.last = seq;
                 }
                 *g.corrective_attempts.entry(task.to_string()).or_insert(0) += 1;
@@ -541,18 +670,29 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
             "complete" => {
                 if let Some(n) = g.nodes.get_mut(task) {
                     n.done = true;
+                    n.completed_by = by.to_string();
+                    n.approved_by.clear();
+                    n.approved_sig_role.clear();
+                    n.approved_sig_pk.clear();
+                    n.done_seq = seq;
                     n.owner.clear();
                     n.handoff.clear();
                     n.invalidated_by = 0;
                     n.last = seq;
                 }
-                g.completed_evidence.insert(task.to_string(), text.to_string());
+                g.completed_evidence.insert(task.to_string(), clean_text.to_string());
                 g.completed_count += 1;
                 lifecycle.push("complete");
             }
             "reopen" => {
                 if let Some(n) = g.nodes.get_mut(task) {
                     n.done = false;
+                    n.approved_by.clear();
+                    n.approved_sig_role.clear();
+                    n.approved_sig_pk.clear();
+                    n.completed_by.clear();
+                    n.done_seq = 0;
+                    n.last_reopen_seq = seq;
                     n.last = seq;
                 }
                 *g.corrective_attempts.entry(task.to_string()).or_insert(0) += 1;
@@ -581,7 +721,13 @@ fn load_graph(target_dir: &Path) -> Result<ProjectGraph, String> {
     Ok(g)
 }
 
-fn discover_gaps(g: &ProjectGraph, strict: bool, max_corrective: u64) -> Vec<Gap> {
+fn discover_gaps(
+    g: &ProjectGraph,
+    strict: bool,
+    max_corrective: u64,
+    required_profiles: &[String],
+    trust_human: Option<&str>,
+) -> Vec<Gap> {
     let mut gaps = Vec::new();
     let (goal_count, _) = g.milestone_counts();
     let active_goals: Vec<&Node> = g
@@ -613,6 +759,92 @@ fn discover_gaps(g: &ProjectGraph, strict: bool, max_corrective: u64) -> Vec<Gap
 
     for n in &nodes {
         if n.done {
+            if strict && n.milestone {
+                let has_crit = !n.acceptance.trim().is_empty();
+                let has_prereqs = !n.needs.is_empty();
+                let has_ev = g
+                    .completed_evidence
+                    .get(&n.id)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let has_reviewer = !n.reviewer.is_empty();
+                let has_approved = !n.approved_by.is_empty();
+                let independent = has_approved
+                    && n.approved_by != n.submitted_by
+                    && n.approved_by != n.completed_by
+                    && (!has_reviewer || n.approved_by == n.reviewer);
+                if !has_crit {
+                    gaps.push(Gap {
+                        kind: "missing_criteria".to_string(),
+                        task: n.id.clone(),
+                        parent: String::new(),
+                        detail: format!("Goal '{}' has no observable acceptance criteria (--strict).", n.title),
+                    });
+                }
+                if !has_prereqs {
+                    gaps.push(Gap {
+                        kind: "undecomposed_goal".to_string(),
+                        task: n.id.clone(),
+                        parent: String::new(),
+                        detail: format!("Completed goal '{}' has no subgoals or tasks attached via needs (--strict).", n.title),
+                    });
+                }
+                if !has_ev {
+                    gaps.push(Gap {
+                        kind: "missing_evidence".to_string(),
+                        task: n.id.clone(),
+                        parent: String::new(),
+                        detail: format!("Completed goal '{}' lacks recorded acceptance/verification evidence (--strict).", n.title),
+                    });
+                }
+                if !has_reviewer || !has_approved {
+                    gaps.push(Gap {
+                        kind: "unverified_goal".to_string(),
+                        task: n.id.clone(),
+                        parent: String::new(),
+                        detail: format!("Completed goal '{}' lacks assigned reviewer approval (--strict).", n.title),
+                    });
+                } else if !independent {
+                    gaps.push(Gap {
+                        kind: "approval_not_independent".to_string(),
+                        task: n.id.clone(),
+                        parent: String::new(),
+                        detail: format!("Completed goal '{}' was not approved independently of its builder/submitter (--strict).", n.title),
+                    });
+                }
+                if !rules::done_goal_strict_ok(strict, has_crit, has_prereqs, has_ev, has_reviewer && independent)
+                    && !gaps.iter().any(|gp| gp.task == n.id)
+                {
+                    gaps.push(Gap {
+                        kind: "unverified_goal".to_string(),
+                        task: n.id.clone(),
+                        parent: String::new(),
+                        detail: format!("Completed goal '{}' failed strict verification contract.", n.title),
+                    });
+                }
+                for dep in &n.needs {
+                    if let Some(child) = g.nodes.get(dep) {
+                        if parked_disposition(&child.hold).is_some() {
+                            gaps.push(Gap {
+                                kind: "parked_prereq".to_string(),
+                                task: child.id.clone(),
+                                parent: n.id.clone(),
+                                detail: format!("Parked prerequisite '{}' is still wired to completed goal '{}'.", child.title, n.title),
+                            });
+                        } else if !child.done {
+                            gaps.push(Gap {
+                                kind: "unmet_prereq".to_string(),
+                                task: child.id.clone(),
+                                parent: n.id.clone(),
+                                detail: format!(
+                                    "Unfinished prerequisite '{}' ({}) is still wired to completed goal '{}'.",
+                                    child.title, g.status(child), n.title
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
             continue;
         }
         let is_parked = parked_disposition(&n.hold).is_some();
@@ -712,7 +944,43 @@ fn discover_gaps(g: &ProjectGraph, strict: bool, max_corrective: u64) -> Vec<Gap
             });
         }
     }
+    profile::validate_project_profiles(g, required_profiles, trust_human, &mut gaps);
     gaps
+}
+
+fn append_standards_gaps(
+    root: &Path,
+    cfg: &Config,
+    entry: &ProjectEntry,
+    target_dir: &Path,
+    linked: bool,
+    require_standards: bool,
+    gaps: &mut Vec<Gap>,
+) {
+    let (all_stds, std_errors) = match standards::load_all(root, cfg) {
+        Ok(pair) => pair,
+        Err(e) => (Vec::new(), vec![e]),
+    };
+    for e in std_errors {
+        gaps.push(Gap {
+            kind: "standards_error".to_string(),
+            task: String::new(),
+            parent: String::new(),
+            detail: e,
+        });
+    }
+    if require_standards {
+        let is_code = standards::is_code_project(&entry.path, target_dir, linked);
+        let applicable = standards::active_for_project(&all_stds, &entry.rel, is_code);
+        if applicable.is_empty() {
+            gaps.push(Gap {
+                kind: "missing_standards".to_string(),
+                task: String::new(),
+                parent: String::new(),
+                detail: format!("No active applicable standards found under {}/ (--require-standards).", cfg.standards_dir),
+            });
+        }
+    }
 }
 
 fn convergence_label(g: &ProjectGraph, gaps: &[Gap]) -> &'static str {
@@ -823,26 +1091,38 @@ fn load_entries_for_goal(
 struct LoadedGraph {
     entry: ProjectEntry,
     linked: bool,
+    target_dir: Option<PathBuf>,
     graph: Option<ProjectGraph>,
     error: Option<String>,
 }
 
 fn load_graphs_parallel(entries: &[ProjectEntry]) -> Vec<LoadedGraph> {
+    load_graphs_parallel_with_trust(entries, None)
+}
+
+fn load_graphs_parallel_with_trust(
+    entries: &[ProjectEntry],
+    trust_human: Option<&str>,
+) -> Vec<LoadedGraph> {
+    let trust_owned = trust_human.map(|s| s.to_string());
     thread::scope(|s| {
         let handles: Vec<_> = entries
             .iter()
             .map(|e| {
+                let trust_ref = trust_owned.as_deref();
                 s.spawn(move || match config::resolve_managed_target(e) {
-                    Ok((tdir, linked)) => match load_graph(&tdir) {
+                    Ok((tdir, linked)) => match load_graph_with_trust(&tdir, trust_ref) {
                         Ok(g) => LoadedGraph {
                             entry: e.clone(),
                             linked,
+                            target_dir: Some(tdir),
                             graph: Some(g),
                             error: None,
                         },
                         Err(err) => LoadedGraph {
                             entry: e.clone(),
                             linked,
+                            target_dir: Some(tdir),
                             graph: None,
                             error: Some(err),
                         },
@@ -850,6 +1130,7 @@ fn load_graphs_parallel(entries: &[ProjectEntry]) -> Vec<LoadedGraph> {
                     Err(err) => LoadedGraph {
                         entry: e.clone(),
                         linked: e.has_link,
+                        target_dir: None,
                         graph: None,
                         error: Some(err),
                     },
@@ -921,18 +1202,34 @@ fn node_to_json(g: &ProjectGraph, node: &Node, visited: &mut BTreeSet<String>) -
     ])
 }
 
-fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool, u64), String> {
-    let mut sel: Option<String> = None;
-    let mut as_json = false;
-    let mut strict = false;
-    let mut max_corrective = DEFAULT_MAX_CORRECTIVE;
+struct GoalFlags {
+    sel: Option<String>,
+    as_json: bool,
+    strict: bool,
+    max_corrective: u64,
+    required_profiles: Vec<String>,
+    trust_human: Option<String>,
+    require_standards: bool,
+}
+
+fn parse_sel_and_flags(args: &[String]) -> Result<GoalFlags, String> {
+    let mut f = GoalFlags {
+        sel: None,
+        as_json: false,
+        strict: false,
+        max_corrective: DEFAULT_MAX_CORRECTIVE,
+        required_profiles: Vec::new(),
+        trust_human: None,
+        require_standards: false,
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => { as_json = true; i += 1; }
-            "--strict" => { strict = true; i += 1; }
+            "--json" => { f.as_json = true; i += 1; }
+            "--strict" => { f.strict = true; i += 1; }
+            "--require-standards" => { f.require_standards = true; i += 1; }
             "--all" => {
-                if sel.is_some() {
+                if f.sel.is_some() {
                     return Err("Use either SELECTOR or --all, not both.".to_string());
                 }
                 i += 1;
@@ -941,33 +1238,84 @@ fn parse_sel_and_flags(args: &[String]) -> Result<(Option<String>, bool, bool, u
                 if i + 1 >= args.len() {
                     return Err("Missing value for --max-corrective".to_string());
                 }
-                max_corrective = args[i + 1].parse::<u64>()
+                f.max_corrective = args[i + 1].parse::<u64>()
                     .map_err(|_| "Use a nonnegative integer for --max-corrective.".to_string())?;
+                i += 2;
+            }
+            "--require-profile" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --require-profile".to_string());
+                }
+                f.required_profiles.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--trust-human" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --trust-human".to_string());
+                }
+                f.trust_human = Some(args[i + 1].clone());
                 i += 2;
             }
             other if other.starts_with('-') => return Err(format!("Unknown option: {}", other)),
             other => {
-                if sel.is_some() {
+                if f.sel.is_some() {
                     return Err("Unexpected extra positional argument.".to_string());
                 }
-                sel = Some(other.to_string());
+                f.sel = Some(other.to_string());
                 i += 1;
             }
         }
     }
-    Ok((sel, as_json, strict, max_corrective))
+    Ok(f)
+}
+
+fn resolve_trust_human(cli: Option<&str>, cfg_key: Option<&str>) -> Result<Option<String>, String> {
+    let check = |s: &str| -> Result<(), String> {
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("Expected 64-character lowercase hex Ed25519 public key for --trust-human / trustedHumanKey.".to_string());
+        }
+        Ok(())
+    };
+    match (cli, cfg_key) {
+        (Some(c), Some(k)) => {
+            check(c)?;
+            check(k)?;
+            if c != k {
+                return Err("--trust-human conflicts with workspace trustedHumanKey.".to_string());
+            }
+            Ok(Some(c.to_string()))
+        }
+        (Some(c), None) => { check(c)?; Ok(Some(c.to_string())) }
+        (None, Some(k)) => { check(k)?; Ok(Some(k.to_string())) }
+        (None, None) => Ok(None),
+    }
+}
+
+fn worst_auth_status<'a>(cur: &'a str, next: &'a str) -> &'a str {
+    let rank = |s: &str| match s {
+        "key_mismatch" => 4,
+        "unauthenticated_missing_sig" => 3,
+        "untrusted_no_anchor" => 2,
+        "cryptographically_verified_against_pinned_key" => 1,
+        _ => 0,
+    };
+    if rank(next) > rank(cur) { next } else { cur }
 }
 
 fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, strict, max_corrective) = parse_sel_and_flags(args)?;
-    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
-    let loaded = load_graphs_parallel(&entries);
+    let f = parse_sel_and_flags(args)?;
+    let trust = resolve_trust_human(f.trust_human.as_deref(), cfg.trusted_human_key.as_deref())?;
+    let entries = load_entries_for_goal(root, cfg, f.sel.as_deref())?;
+    let loaded = load_graphs_parallel_with_trust(&entries, trust.as_deref());
 
-    if as_json {
+    if f.as_json {
         let mut rows = Vec::new();
         for lg in &loaded {
             if let Some(ref g) = lg.graph {
-                let gaps = discover_gaps(g, strict, max_corrective);
+                let mut gaps = discover_gaps(g, f.strict, f.max_corrective, &f.required_profiles, trust.as_deref());
+                if let Some(ref td) = lg.target_dir {
+                    append_standards_gaps(root, cfg, &lg.entry, td, lg.linked, f.require_standards, &mut gaps);
+                }
                 let (goal_count, done_goals) = g.milestone_counts();
                 let conv = convergence_label(g, &gaps);
                 let verified = rules::goal_verified(goal_count, done_goals, gaps.len() as u64);
@@ -1014,7 +1362,10 @@ fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
             println!("  [ERR] {}: {}", lg.entry.rel, lg.error.as_deref().unwrap_or("unknown"));
             continue;
         };
-        let gaps = discover_gaps(g, strict, max_corrective);
+        let mut gaps = discover_gaps(g, f.strict, f.max_corrective, &f.required_profiles, trust.as_deref());
+        if let Some(ref td) = lg.target_dir {
+            append_standards_gaps(root, cfg, &lg.entry, td, lg.linked, f.require_standards, &mut gaps);
+        }
         let (goal_count, done_goals) = g.milestone_counts();
         let conv = convergence_label(g, &gaps);
         let arrow = if lg.linked { " ->" } else { "" };
@@ -1037,17 +1388,22 @@ fn cmd_goal_status(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
 }
 
 fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, strict, max_corrective) = parse_sel_and_flags(args)?;
-    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
-    let loaded = load_graphs_parallel(&entries);
+    let f = parse_sel_and_flags(args)?;
+    let trust = resolve_trust_human(f.trust_human.as_deref(), cfg.trusted_human_key.as_deref())?;
+    let entries = load_entries_for_goal(root, cfg, f.sel.as_deref())?;
+    let loaded = load_graphs_parallel_with_trust(&entries, trust.as_deref());
 
     let mut total_gaps = 0usize;
     let mut json_rows = Vec::new();
+    let mut gap_lists: Vec<Vec<Gap>> = Vec::new();
     for lg in &loaded {
         if let Some(ref g) = lg.graph {
-            let gaps = discover_gaps(g, strict, max_corrective);
+            let mut gaps = discover_gaps(g, f.strict, f.max_corrective, &f.required_profiles, trust.as_deref());
+            if let Some(ref td) = lg.target_dir {
+                append_standards_gaps(root, cfg, &lg.entry, td, lg.linked, f.require_standards, &mut gaps);
+            }
             total_gaps += gaps.len();
-            if as_json {
+            if f.as_json {
                 let items: Vec<Value> = gaps
                     .iter()
                     .map(|gp| {
@@ -1065,11 +1421,14 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
                     ("gaps".to_string(), Value::Arr(items)),
                 ]));
             }
+            gap_lists.push(gaps);
+        } else {
+            gap_lists.push(Vec::new());
         }
     }
-    if as_json {
+    if f.as_json {
         let doc = Value::Obj(vec![
-            ("strict".to_string(), Value::Bool(strict)),
+            ("strict".to_string(), Value::Bool(f.strict)),
             ("total".to_string(), Value::Int(total_gaps as i64)),
             ("projects".to_string(), Value::Arr(json_rows)),
         ]);
@@ -1080,20 +1439,20 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
         "rattleproject goal gaps · {} gap(s) across {} project(s){}",
         total_gaps,
         loaded.len(),
-        if strict { " (strict)" } else { "" }
+        if f.strict { " (strict)" } else { "" }
     );
-    for lg in &loaded {
-        let Some(ref g) = lg.graph else {
+    for (idx, lg) in loaded.iter().enumerate() {
+        if lg.graph.is_none() {
             println!("  [ERR] {}: {}", lg.entry.rel, lg.error.as_deref().unwrap_or("unknown"));
             continue;
-        };
-        let gaps = discover_gaps(g, strict, max_corrective);
+        }
+        let gaps = &gap_lists[idx];
         if gaps.is_empty() {
             println!("  [0] {}  (verified)", lg.entry.rel);
             continue;
         }
         println!("  [{}] {}", gaps.len(), lg.entry.rel);
-        for gp in &gaps {
+        for gp in gaps {
             let short = if gp.task.len() >= 12 { &gp.task[..12] } else { &gp.task };
             if short.is_empty() {
                 println!("      - [{}] {}", gp.kind, gp.detail);
@@ -1106,17 +1465,44 @@ fn cmd_goal_gaps(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
 }
 
 fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, strict, max_corrective) = parse_sel_and_flags(args)?;
-    let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
-    let loaded = load_graphs_parallel(&entries);
+    let f = parse_sel_and_flags(args)?;
+    let trust = resolve_trust_human(f.trust_human.as_deref(), cfg.trusted_human_key.as_deref())?;
+    let entries = load_entries_for_goal(root, cfg, f.sel.as_deref())?;
+    let loaded = load_graphs_parallel_with_trust(&entries, trust.as_deref());
+
+    if loaded.is_empty() {
+        if f.as_json {
+            let doc = Value::Obj(vec![
+                ("strict".to_string(), Value::Bool(f.strict)),
+                ("verified".to_string(), Value::Bool(false)),
+                ("escalate".to_string(), Value::Bool(false)),
+                ("failed".to_string(), Value::Int(1)),
+                ("verificationScope".to_string(), Value::Str(profile::SCOPE_NOTE.to_string())),
+                ("subjectiveUxEvaluated".to_string(), Value::Bool(false)),
+                ("humanAuthorization".to_string(), Value::Str("not_applicable".to_string())),
+                ("error".to_string(), Value::Str("No managed Rattletassk projects found in workspace.".to_string())),
+                ("projects".to_string(), Value::Arr(Vec::new())),
+            ]);
+            println!("{}", json::to_json_pretty(&doc));
+        } else {
+            println!("[NOT VERIFIED] No managed Rattletassk projects found in workspace.");
+        }
+        return Err("No managed Rattletassk projects found in workspace.".to_string());
+    }
 
     let mut failed = 0usize;
     let mut escalate_any = false;
+    let mut overall_auth: &str = "not_applicable";
     let mut rows = Vec::new();
     for lg in &loaded {
         match lg.graph {
             Some(ref g) => {
-                let gaps = discover_gaps(g, strict, max_corrective);
+                let mut gaps = discover_gaps(g, f.strict, f.max_corrective, &f.required_profiles, trust.as_deref());
+                if let Some(ref td) = lg.target_dir {
+                    append_standards_gaps(root, cfg, &lg.entry, td, lg.linked, f.require_standards, &mut gaps);
+                }
+                let proj_auth = profile::human_auth_status(g, &f.required_profiles, trust.as_deref());
+                overall_auth = worst_auth_status(overall_auth, proj_auth);
                 let escalate = gaps.iter().any(|gp| gp.kind == "budget_exhausted");
                 if escalate {
                     escalate_any = true;
@@ -1127,11 +1513,12 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
                 if !ok {
                     failed += 1;
                 }
-                if as_json {
+                if f.as_json {
                     rows.push(Value::Obj(vec![
                         ("project".to_string(), Value::Str(lg.entry.rel.clone())),
                         ("verified".to_string(), Value::Bool(ok)),
                         ("escalate".to_string(), Value::Bool(escalate)),
+                        ("humanAuthorization".to_string(), Value::Str(proj_auth.to_string())),
                         ("goals".to_string(), Value::Int(goal_count as i64)),
                         ("goalsDone".to_string(), Value::Int(done_goals as i64)),
                         ("gaps".to_string(), Value::Int(gaps.len() as i64)),
@@ -1146,19 +1533,22 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
                         "NOT VERIFIED"
                     };
                     println!(
-                        "[{}] {}  ({}/{} goals · {} gap(s) · {})",
-                        tag, lg.entry.rel, done_goals, goal_count, gaps.len(), conv
+                        "[{}] {}  ({}/{} goals · {} gap(s) · {} · humanAuth={})",
+                        tag, lg.entry.rel, done_goals, goal_count, gaps.len(), conv, proj_auth
                     );
                 }
             }
             None => {
                 failed += 1;
                 let msg = lg.error.as_deref().unwrap_or("unknown");
-                if as_json {
+                let proj_auth = if msg.contains("key mismatch") { "key_mismatch" } else { "unauthenticated_missing_sig" };
+                overall_auth = worst_auth_status(overall_auth, proj_auth);
+                if f.as_json {
                     rows.push(Value::Obj(vec![
                         ("project".to_string(), Value::Str(lg.entry.rel.clone())),
                         ("verified".to_string(), Value::Bool(false)),
                         ("escalate".to_string(), Value::Bool(false)),
+                        ("humanAuthorization".to_string(), Value::Str(proj_auth.to_string())),
                         ("error".to_string(), Value::Str(msg.to_string())),
                     ]));
                 } else {
@@ -1167,15 +1557,20 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
             }
         }
     }
-    if as_json {
+    if f.as_json {
         let doc = Value::Obj(vec![
-            ("strict".to_string(), Value::Bool(strict)),
+            ("strict".to_string(), Value::Bool(f.strict)),
             ("verified".to_string(), Value::Bool(failed == 0)),
             ("escalate".to_string(), Value::Bool(escalate_any)),
             ("failed".to_string(), Value::Int(failed as i64)),
+            ("verificationScope".to_string(), Value::Str(profile::SCOPE_NOTE.to_string())),
+            ("subjectiveUxEvaluated".to_string(), Value::Bool(false)),
+            ("humanAuthorization".to_string(), Value::Str(overall_auth.to_string())),
             ("projects".to_string(), Value::Arr(rows)),
         ]);
         println!("{}", json::to_json_pretty(&doc));
+    } else if failed == 0 {
+        println!("Note: scope={}; subjectiveUxEvaluated=false; humanAuthorization={}.", profile::SCOPE_NOTE, overall_auth);
     }
     if failed > 0 {
         return Err(format!("{} project(s) not goal-verified.", failed));
@@ -1184,7 +1579,9 @@ fn cmd_goal_verify(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Str
 }
 
 fn cmd_goal_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
-    let (sel, as_json, _, _) = parse_sel_and_flags(args)?;
+    let f = parse_sel_and_flags(args)?;
+    let sel = f.sel;
+    let as_json = f.as_json;
     let entries = load_entries_for_goal(root, cfg, sel.as_deref())?;
     let loaded = load_graphs_parallel(&entries);
 
@@ -1277,7 +1674,7 @@ fn cmd_goal_next(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-fn req_prefix() -> String {
+pub(crate) fn req_prefix() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1285,7 +1682,7 @@ fn req_prefix() -> String {
     format!("rpgoal.{}.{}", std::process::id(), nanos)
 }
 
-fn ensure_worker(target_dir: &Path, agent_opt: Option<&str>) -> Result<String, String> {
+pub(crate) fn ensure_worker(target_dir: &Path, agent_opt: Option<&str>) -> Result<String, String> {
     if let Some(a) = agent_opt {
         return Ok(a.to_string());
     }
@@ -1296,7 +1693,7 @@ fn ensure_worker(target_dir: &Path, agent_opt: Option<&str>) -> Result<String, S
     Ok(w)
 }
 
-fn resolve_target_dir(root: &Path, cfg: &Config, selector: &str) -> Result<(ProjectEntry, PathBuf), String> {
+pub(crate) fn resolve_target_dir(root: &Path, cfg: &Config, selector: &str) -> Result<(ProjectEntry, PathBuf), String> {
     let entries = config::discover_projects(root, cfg, false)?;
     let chosen = config::select_project(&entries, selector)?.clone();
     let (target_dir, _) = config::resolve_managed_target(&chosen)?;
@@ -1314,6 +1711,8 @@ fn cmd_goal_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
     let mut reviewer: Option<String> = None;
     let mut parent: Option<String> = None;
     let mut agent: Option<String> = None;
+    let mut key_file: Option<String> = None;
+    let mut sig_arg: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -1332,9 +1731,14 @@ fn cmd_goal_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
             "--reviewer" => reviewer = Some(val),
             "--parent" => parent = Some(val),
             "--agent" => agent = Some(val),
+            "--key" => key_file = Some(val),
+            "--sig" => sig_arg = Some(val),
             other => return Err(format!("Unknown option for goal add: {}", other)),
         }
         i += 2;
+    }
+    if key_file.is_some() && sig_arg.is_some() {
+        return Err("Use either --key or --sig, not both.".to_string());
     }
     let crit = criteria.ok_or_else(|| "Supply --criteria TEXT describing observable proof for this goal.".to_string())?;
     if crit.trim().is_empty() {
@@ -1349,10 +1753,18 @@ fn cmd_goal_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
     let base = req_prefix();
     let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
 
-    let out = rt::rt(
-        &["--agent", &worker, "--at", &head, "--request", &format!("{}.m", base), "milestone", title, &crit],
-        Some(&target_dir),
-    )?;
+    let mut auth_args: Vec<String> = Vec::new();
+    if let Some(ref k) = key_file {
+        auth_args.push("--key".to_string());
+        auth_args.push(k.clone());
+    } else if let Some(ref s) = sig_arg {
+        auth_args.push("--sig".to_string());
+        auth_args.push(s.clone());
+    }
+    let mut mcmd: Vec<String> = vec!["--agent".to_string(), worker.clone()];
+    mcmd.extend_from_slice(&auth_args);
+    mcmd.extend(["--at".to_string(), head.clone(), "--request".to_string(), format!("{}.m", base), "milestone".to_string(), title.clone(), crit.clone()]);
+    let out = rt::rt(&mcmd.iter().map(String::as_str).collect::<Vec<_>>(), Some(&target_dir))?;
     let ev = json::parse(&out).map_err(|e| format!("Invalid milestone receipt: {}", e))?;
     let new_id = json_str(&ev, "task").to_string();
     head = json_str(&ev, "id").to_string();
@@ -1365,17 +1777,17 @@ fn cmd_goal_add(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
         head = json_str(&json::parse(&out_p)?, "id").to_string();
     }
     if let Some(ref r) = reviewer {
-        let out_r = rt::rt(
-            &["--agent", &worker, "--at", &head, "--request", &format!("{}.r", base), "require", &new_id, r],
-            Some(&target_dir),
-        )?;
+        let mut rcmd: Vec<String> = vec!["--agent".to_string(), worker.clone()];
+        rcmd.extend_from_slice(&auth_args);
+        rcmd.extend(["--at".to_string(), head.clone(), "--request".to_string(), format!("{}.r", base), "require".to_string(), new_id.clone(), r.clone()]);
+        let out_r = rt::rt(&rcmd.iter().map(String::as_str).collect::<Vec<_>>(), Some(&target_dir))?;
         head = json_str(&json::parse(&out_r)?, "id").to_string();
     }
     if let Some(ref pid) = parent_full {
-        let out_n = rt::rt(
-            &["--agent", &worker, "--at", &head, "--request", &format!("{}.n", base), "needs", pid, &new_id],
-            Some(&target_dir),
-        )?;
+        let mut ncmd: Vec<String> = vec!["--agent".to_string(), worker.clone()];
+        ncmd.extend_from_slice(&auth_args);
+        ncmd.extend(["--at".to_string(), head.clone(), "--request".to_string(), format!("{}.n", base), "needs".to_string(), pid.clone(), new_id.clone()]);
+        let out_n = rt::rt(&ncmd.iter().map(String::as_str).collect::<Vec<_>>(), Some(&target_dir))?;
         head = json_str(&json::parse(&out_n)?, "id").to_string();
     }
     println!("Added goal {} in {} (head {})", new_id, entry.rel, head);
@@ -1571,6 +1983,8 @@ fn cmd_goal_wire(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
     let goal_prefix = &args[1];
     let mut task_prefixes: Vec<String> = Vec::new();
     let mut agent: Option<String> = None;
+    let mut key_file: Option<String> = None;
+    let mut sig_arg: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -1581,6 +1995,20 @@ fn cmd_goal_wire(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
                 agent = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--key" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --key".to_string());
+                }
+                key_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--sig" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for --sig".to_string());
+                }
+                sig_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown option for goal wire: {}", other));
             }
@@ -1589,6 +2017,9 @@ fn cmd_goal_wire(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
                 i += 1;
             }
         }
+    }
+    if key_file.is_some() && sig_arg.is_some() {
+        return Err("Use either --key or --sig, not both.".to_string());
     }
     if task_prefixes.is_empty() {
         return Err("Supply at least one TASK_ID to wire.".to_string());
@@ -1627,11 +2058,21 @@ fn cmd_goal_wire(root: &Path, cfg: &Config, args: &[String]) -> Result<(), Strin
     let worker = ensure_worker(&target_dir, agent.as_deref())?;
     let base = req_prefix();
     let (_, mut head, _) = rt::fetch_verify(&target_dir)?;
+    let mut auth_args: Vec<String> = Vec::new();
+    if goal_node.milestone {
+        if let Some(ref k) = key_file {
+            auth_args.push("--key".to_string());
+            auth_args.push(k.clone());
+        } else if let Some(ref s) = sig_arg {
+            auth_args.push("--sig".to_string());
+            auth_args.push(s.clone());
+        }
+    }
     for (idx, (tid, _)) in to_wire.iter().enumerate() {
-        let out_n = rt::rt(
-            &["--agent", &worker, "--at", &head, "--request", &format!("{}.wire.{}", base, idx), "needs", &goal_id, tid],
-            Some(&target_dir),
-        )?;
+        let mut ncmd: Vec<String> = vec!["--agent".to_string(), worker.clone()];
+        ncmd.extend_from_slice(&auth_args);
+        ncmd.extend(["--at".to_string(), head.clone(), "--request".to_string(), format!("{}.wire.{}", base, idx), "needs".to_string(), goal_id.clone(), tid.clone()]);
+        let out_n = rt::rt(&ncmd.iter().map(String::as_str).collect::<Vec<_>>(), Some(&target_dir))?;
         head = json_str(&json::parse(&out_n)?, "id").to_string();
     }
     println!(
@@ -1730,6 +2171,9 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     let mut done_criteria: Option<String> = None;
     let mut round_tag: Option<String> = None;
     let mut agent: Option<String> = None;
+    let mut required_profiles: Vec<String> = Vec::new();
+    let mut trust_human: Option<String> = None;
+    let mut require_standards = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1737,7 +2181,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             "--json" => { as_json = true; i += 1; }
             "--strict" => { strict = true; i += 1; }
             "--force" => { force = true; i += 1; }
-            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--round" | "--agent" | "--max-corrective") => {
+            "--require-standards" => { require_standards = true; i += 1; }
+            flag @ ("--append" | "--type" | "--severity" | "--source" | "--evidence" | "--work" | "--done" | "--round" | "--agent" | "--max-corrective" | "--require-profile" | "--trust-human") => {
                 if i + 1 >= args.len() {
                     return Err(format!("Missing value for {}", flag));
                 }
@@ -1752,6 +2197,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
                     "--done" => done_criteria = Some(val),
                     "--round" => round_tag = Some(val),
                     "--agent" => agent = Some(val),
+                    "--require-profile" => required_profiles.push(val),
+                    "--trust-human" => trust_human = Some(val),
                     "--max-corrective" => {
                         max_corrective = val.parse::<u64>()
                             .map_err(|_| "Use a nonnegative integer for --max-corrective.".to_string())?;
@@ -1764,8 +2211,9 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         }
     }
 
+    let trust = resolve_trust_human(trust_human.as_deref(), cfg.trusted_human_key.as_deref())?;
     let (entry, target_dir) = resolve_target_dir(root, cfg, selector)?;
-    let graph = load_graph(&target_dir)?;
+    let graph = load_graph_with_trust(&target_dir, trust.as_deref())?;
 
     if let Some(ref goal_prefix) = append_goal {
         let gtype = gap_type.ok_or_else(|| "Supply --type missing|partial|contradicts|unrequested.".to_string())?;
@@ -1856,7 +2304,8 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
     }
 
     // Read-only convergence audit packet (disregards completion status as proof)
-    let gaps = discover_gaps(&graph, strict, max_corrective);
+    let mut gaps = discover_gaps(&graph, strict, max_corrective, &required_profiles, trust.as_deref());
+    append_standards_gaps(root, cfg, &entry, &target_dir, entry.has_link, require_standards, &mut gaps);
     let superseded = superseded_decisions(&graph.decisions);
     let (all_stds, std_errors) = match standards::load_all(root, cfg) {
         Ok(pair) => pair,
@@ -1968,6 +2417,7 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
             ("verified".to_string(), Value::Bool(verified)),
             ("workspaceStandards".to_string(), Value::Arr(ws_stds_json)),
             ("standardsErrors".to_string(), Value::Arr(std_errors.iter().map(|e| Value::Str(e.clone())).collect())),
+            ("profiles".to_string(), profile::profiles_to_json(&graph)),
             ("invariants".to_string(), Value::Arr(invariants_json)),
             ("constraints".to_string(), Value::Arr(constraints_json)),
             ("goals".to_string(), Value::Arr(goals_json)),
@@ -2026,6 +2476,28 @@ fn cmd_goal_converge(root: &Path, cfg: &Config, args: &[String]) -> Result<(), S
         for s in &ws_stds {
             let tag = if s.severity == "critical" { "[CRITICAL]" } else { "[standard]" };
             println!("  - {} {} ({}): {}", tag, s.id, s.severity, s.title);
+        }
+    }
+    let parsed_prof = profile::parse_profiles(&graph);
+    if !parsed_prof.required.is_empty() || !parsed_prof.active.is_empty() || !parsed_prof.malformed.is_empty() || !parsed_prof.rebound.is_empty() {
+        println!(
+            "\nQuality profiles (required: {}, active: {}, malformed: {}, rebound: {})",
+            parsed_prof.required.len(),
+            parsed_prof.active.len(),
+            parsed_prof.malformed.len(),
+            parsed_prof.rebound.len()
+        );
+        for r in &parsed_prof.required {
+            println!("  - [required] {}", r);
+        }
+        for p in parsed_prof.active.values() {
+            println!("  - [active] {} goal={} candidate={} (profile #{})", p.profile, &p.goal_id[..12], p.candidate, p.profile_seq);
+        }
+        for (seq, err) in &parsed_prof.malformed {
+            println!("  - [malformed #{}] {}", seq, err);
+        }
+        for (seq, gid, err) in &parsed_prof.rebound {
+            println!("  - [rebound #{}] {} {}", seq, &gid[..gid.len().min(12)], err);
         }
     }
     println!("\nDecisions ({})", plain_decisions.len());
@@ -2198,18 +2670,20 @@ pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
         println!(
             "rattleproject goal — closed-loop hierarchical goal engine over Rattletassk\n\n\
              Subcommands:\n  \
-               goal status [SELECTOR|--all] [--json] [--strict] [--max-corrective N]\n  \
-               goal gaps [SELECTOR|--all] [--json] [--strict] [--max-corrective N]\n  \
-               goal verify [SELECTOR|--all] [--json] [--strict] [--max-corrective N]\n  \
+               goal status [SELECTOR|--all] [--json] [--strict] [--max-corrective N] [--require-profile ux/v1] [--require-standards] [--trust-human PK]\n  \
+               goal gaps [SELECTOR|--all] [--json] [--strict] [--max-corrective N] [--require-profile ux/v1] [--require-standards] [--trust-human PK]\n  \
+               goal verify [SELECTOR|--all] [--json] [--strict] [--max-corrective N] [--require-profile ux/v1] [--require-standards] [--trust-human PK]\n  \
                goal next [SELECTOR|--all] [--json]\n  \
                goal constraint SELECTOR [--json]\n  \
                goal constraint SELECTOR TEXT --why TEXT [--kind invariant|one-way-door|scope|constraint] [--supersedes SEQ] [--agent W]\n  \
                goal park SELECTOR ID --disposition superseded|obsolete|wont-do|explicitly-unverified --reason TEXT [--agent W]\n  \
-               goal converge SELECTOR [--json] [--strict] [--max-corrective N]\n  \
+               goal converge SELECTOR [--json] [--strict] [--max-corrective N] [--require-profile ux/v1] [--require-standards] [--trust-human PK]\n  \
                goal converge SELECTOR --append GOAL_ID --type T --severity S --source R --evidence E --work W --done C [--round TAG] [--force]\n  \
-               goal add SELECTOR TITLE --criteria TEXT [--priority P] [--reviewer R] [--parent ID] [--agent W]\n  \
+               goal add SELECTOR TITLE --criteria TEXT [--priority P] [--reviewer R] [--parent ID] [--key F|--sig PK:SIG] [--agent W]\n  \
                goal decompose SELECTOR GOAL_ID (--task T --done C | --subgoal T --criteria C | --adopt-task ID)... [--priority P] [--reviewer R] [--agent W]\n  \
-               goal wire SELECTOR GOAL_ID TASK_ID [TASK_ID...] [--agent W]"
+               goal wire SELECTOR GOAL_ID TASK_ID [TASK_ID...] [--key F|--sig PK:SIG] [--agent W]\n  \
+               goal profile list|show|require|apply|candidate|amend ...\n  \
+               goal evidence pre-design|implementation|review|acceptance|cold-run|shipment ..."
         );
         return Ok(());
     }
@@ -2224,6 +2698,8 @@ pub fn cmd_goal(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String
         "add" => cmd_goal_add(root, cfg, &args[1..]),
         "decompose" => cmd_goal_decompose(root, cfg, &args[1..]),
         "wire" => cmd_goal_wire(root, cfg, &args[1..]),
+        "profile" => profile::cmd_profile(root, cfg, &args[1..]),
+        "evidence" => profile::cmd_evidence(root, cfg, &args[1..]),
         other => Err(format!("Unknown goal subcommand: {}. Run 'rattleproject goal --help'.", other)),
     }
 }

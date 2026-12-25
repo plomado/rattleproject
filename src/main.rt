@@ -2,6 +2,7 @@
 mod config;
 mod goal;
 mod json;
+mod profile;
 mod render;
 mod rt;
 mod rules;
@@ -50,7 +51,7 @@ Commands:
   doctor [--json]          Check CLI, config, links, README task IDs, and log integrity
   path SELECTOR            Print the resolved project directory (local or link target)
   head SELECTOR            Verify and print just the 64-char hex head for a project
-  goal <subcmd>            Closed-loop goals: status|gaps|verify|next|add|decompose|wire|constraint|park|converge
+  goal <subcmd>            Closed-loop goals: status|gaps|verify|next|add|decompose|wire|constraint|park|converge|profile|evidence
   standards <subcmd>       Workspace standards: init|list|show|search|add|update|check
   run PROJECT [--] <args...>
                            Exec rattletassk directly inside PROJECT (or its link target)
@@ -68,6 +69,7 @@ Flags for init / adopt:
   --status TEXT       Short status for init README (default: Planned)
   --result TEXT       Initial result text for init README (default: No result yet.)
   --handoff TEXT      Optional handoff note for init README
+  --compact           Initialize Rattletassk log in compact v2 format
 
 Keep secrets and credentials out of flags, prompts, and logs.";
 
@@ -75,6 +77,7 @@ Keep secrets and credentials out of flags, prompts, and logs.";
 struct FlagSet {
     wizard: bool,
     preview: bool,
+    compact: bool,
     values: BTreeMap<String, String>,
 }
 
@@ -101,6 +104,11 @@ fn parse_flags(args: &[String]) -> Result<(bool, FlagSet), String> {
         }
         if arg == "--preview" {
             fs.preview = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--compact" {
+            fs.compact = true;
             i += 1;
             continue;
         }
@@ -242,7 +250,7 @@ fn load_template_text(root: &Path, cfg: &Config) -> Result<String, String> {
     Ok(render::DEFAULT_TEMPLATE.to_string())
 }
 
-fn init_log(dir: &Path, values: &InitValues) -> Result<String, String> {
+fn init_log(dir: &Path, values: &InitValues, compact: bool) -> Result<String, String> {
     let log_path = dir.join(LOG_NAME);
     if config::path_lexists(&log_path) {
         return Err(format!("{} already exists. Refusing to overwrite.", LOG_NAME));
@@ -251,7 +259,11 @@ fn init_log(dir: &Path, values: &InitValues) -> Result<String, String> {
     if worker.is_empty() {
         return Err("rattletassk worker returned an empty identity.".to_string());
     }
-    let init_out = rt::rt(&["--agent", &worker, "--at", "root", "--request", "init.001", "init", &values.title], Some(dir))?;
+    let init_out = if compact {
+        rt::rt(&["--agent", &worker, "--at", "root", "--request", "init.001", "init", &values.title, "--compact"], Some(dir))?
+    } else {
+        rt::rt(&["--agent", &worker, "--at", "root", "--request", "init.001", "init", &values.title], Some(dir))?
+    };
     let init_ev = json::parse(&init_out).map_err(|e| format!("Invalid init receipt JSON: {}", e))?;
     let init_id = init_ev.get("id").and_then(|v| v.as_str())
         .ok_or_else(|| "Missing event id in init receipt.".to_string())?;
@@ -448,7 +460,7 @@ fn cmd_init(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
         if config::path_lexists(&dest.join("README.md")) {
             return Err("README.md already exists. Refusing to overwrite.".to_string());
         }
-        let task_id = init_log(&dest, &iv)?;
+        let task_id = init_log(&dest, &iv, fs.compact)?;
         let final_readme = render::render_readme(&template_text, &iv, Some(&task_id))?;
         rt::publish_file_atomic(&dest, "README.md", &final_readme)?;
         let _ = dir_lock.unlock();
@@ -534,7 +546,7 @@ fn cmd_adopt(root: &Path, args: &[String]) -> Result<(), String> {
         }
     }
 
-    match init_log(&dest, &iv) {
+    match init_log(&dest, &iv, fs.compact) {
         Ok(task_id) => {
             let _ = dir_lock.unlock();
             println!(

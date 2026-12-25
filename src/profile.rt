@@ -1,0 +1,1215 @@
+#![dialect(Rust)]
+// Built-in, versioned UX profile (ux/v1) layered one-way on canonical
+// rattletassk events and Ed25519 signatures. No parallel log, no shell exec.
+// Verifies structural/cryptographic receipt integrity only — never subjective UX.
+
+use crate::config::{self, Config};
+use crate::goal::{self, Gap, ProjectGraph, RawEvent};
+use crate::json::{self, Value};
+use crate::rt;
+use crate::rules;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+pub const PROFILE_UX_V1: &str = "ux/v1";
+pub const SCOPE_NOTE: &str = "structural_and_cryptographic_receipts_only";
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_IMG_BYTES: usize = 1024;
+const MIN_IMG_W: u32 = 320;
+const MIN_IMG_H: u32 = 200;
+
+const K256: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut m = Vec::with_capacity(data.len() + 72);
+    m.extend_from_slice(data);
+    m.push(0x80);
+    while m.len() % 64 != 56 { m.push(0); }
+    m.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    let mut w = [0u32; 64];
+    for c in m.chunks_exact(64) {
+        for i in 0..16 { let j = i * 4; w[i] = u32::from_be_bytes([c[j],c[j+1],c[j+2],c[j+3]]); }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let [mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut hh] = h;
+        for i in 0..64 {
+            let t1 = hh.wrapping_add(e.rotate_right(6)^e.rotate_right(11)^e.rotate_right(25))
+                .wrapping_add((e&f)^((!e)&g)).wrapping_add(K256[i]).wrapping_add(w[i]);
+            let t2 = (a.rotate_right(2)^a.rotate_right(13)^a.rotate_right(22))
+                .wrapping_add((a&b)^(a&c)^(b&c));
+            hh=g; g=f; f=e; e=d.wrapping_add(t1); d=c; c=b; b=a; a=t1.wrapping_add(t2);
+        }
+        let add = [a,b,c,d,e,f,g,hh];
+        for i in 0..8 { h[i] = h[i].wrapping_add(add[i]); }
+    }
+    let mut out = String::with_capacity(64);
+    for v in h { out.push_str(&format!("{:08x}", v)); }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct UxProfile {
+    pub profile: String,
+    pub goal_id: String,
+    pub candidate: String,
+    pub manifest: String,
+    pub manifest_sha: String,
+    pub profile_seq: u64,
+    pub candidate_seq: u64,
+    pub amended: bool,
+    pub gates: [String; 6], // G1..G6: pre-design, impl, review, accept, cold-run, ship
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedProfiles {
+    pub required: BTreeSet<String>,
+    pub active: BTreeMap<String, UxProfile>,
+    pub malformed: Vec<(u64, String)>,
+    pub rebound: Vec<(u64, String, String)>,
+    pub human_key: String,
+    pub planners: BTreeSet<String>,
+}
+
+const GATE_NAMES: [&str; 6] = [
+    "pre-design", "implementation", "independent-review", "human-acceptance", "cold-run", "shipment",
+];
+const GATE_KEYS: [&str; 6] = [
+    "pre_design", "implementation", "independent_review", "human_acceptance", "cold_run", "shipment",
+];
+
+fn is_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn is_tok(s: &str, max: usize, extra: &str) -> bool {
+    !s.is_empty() && s.len() <= max
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.as_bytes().contains(&b))
+}
+fn valid_cand(s: &str) -> bool {
+    s.split_once('@').is_some_and(|(a, b)| !b.contains('@') && is_tok(a, 64, "._-") && is_tok(b, 64, "._-"))
+}
+fn valid_actor(s: &str) -> bool { is_tok(s, 96, "-_.@") }
+fn is_placeholder(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        ""|"ok"|"done"|"pass"|"passed"|"lgtm"|"looks good"|"good"|"tbd"|"todo"|"n/a"|"na"|"none"|"placeholder"|"accepted"|"approved"
+    )
+}
+fn push_gap(gaps: &mut Vec<Gap>, kind: &str, task: &str, parent: &str, detail: String) {
+    gaps.push(Gap { kind: kind.into(), task: task.into(), parent: parent.into(), detail });
+}
+fn split_csv(s: &str) -> Vec<String> {
+    s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).map(String::from).collect()
+}
+fn jstr<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(|x| x.as_str()).unwrap_or("") }
+fn jbool(v: &Value, k: &str) -> bool { v.get(k).and_then(|x| x.as_bool()).unwrap_or(false) }
+fn jarr_len(v: &Value, k: &str) -> usize { v.get(k).and_then(|x| x.as_arr()).map(|a| a.len()).unwrap_or(0) }
+
+fn validate_rel(rel: &str) -> Result<(), String> {
+    if rel.is_empty() || rel.len() > 512 || config::has_control_chars(rel)
+        || rel.starts_with('/') || rel.ends_with('/') || rel.contains('\\') || rel.contains("//")
+        || rel.bytes().any(|b| matches!(b, b';'|b'`'|b'$'|b'|'|b'&'|b'<'|b'>'|b','|b'#'))
+        || rel.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(format!("Unsafe artifact path '{}'.", rel));
+    }
+    Ok(())
+}
+
+// TOCTOU-safe bounded read: O_NOFOLLOW|O_NONBLOCK, fd-metadata check, take(MAX+1),
+// and post-read (dev,ino) identity verification on the relative path.
+fn read_project_file(project_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    validate_rel(rel)?;
+    let bm = fs::symlink_metadata(project_dir)
+        .map_err(|_| format!("Project dir unavailable: {}", project_dir.display()))?;
+    if bm.file_type().is_symlink() || !bm.file_type().is_dir() {
+        return Err("Project dir must not be a symlink.".into());
+    }
+    let base = fs::canonicalize(project_dir).map_err(|e| format!("canonicalize: {}", e))?;
+    let mut cur = base.clone();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, seg) in parts.iter().enumerate() {
+        cur.push(seg);
+        let m = fs::symlink_metadata(&cur).map_err(|_| format!("Artifact not found: '{}'.", rel))?;
+        if m.file_type().is_symlink() {
+            return Err(format!("Symlink rejected in artifact path '{}'.", rel));
+        }
+        if i + 1 < parts.len() && !m.file_type().is_dir() {
+            return Err(format!("Non-directory parent in '{}'.", rel));
+        }
+    }
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(rt::open_flags_nofollow_nonblock())
+        .open(&cur)
+        .map_err(|e| format!("Cannot open artifact '{}': {}", rel, e))?;
+    let m1 = f.metadata().map_err(|e| format!("stat '{}': {}", rel, e))?;
+    if !m1.file_type().is_file() || m1.len() == 0 || m1.len() > MAX_BYTES {
+        return Err(format!("Artifact '{}' must be a regular file (1..=64MiB).", rel));
+    }
+    let mut buf = Vec::new();
+    (&mut f).take(MAX_BYTES + 1).read_to_end(&mut buf).map_err(|e| format!("read '{}': {}", rel, e))?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_BYTES {
+        return Err(format!("Artifact '{}' size outside 1..=64MiB.", rel));
+    }
+    let m2 = fs::symlink_metadata(&cur).map_err(|_| format!("Artifact vanished: '{}'.", rel))?;
+    if m2.file_type().is_symlink() || m2.dev() != m1.dev() || m2.ino() != m1.ino() || m2.len() != m1.len() {
+        return Err(format!("Artifact '{}' changed during read (TOCTOU).", rel));
+    }
+    let canon = fs::canonicalize(&cur).map_err(|e| format!("canonicalize '{}': {}", rel, e))?;
+    if !canon.starts_with(&base) {
+        return Err(format!("Artifact '{}' escapes project dir.", rel));
+    }
+    Ok(buf)
+}
+
+pub fn image_dims(b: &[u8]) -> Option<(u32, u32)> {
+    if b.len() >= 24 && b.starts_with(&[0x89,b'P',b'N',b'G',0x0d,0x0a,0x1a,0x0a]) && &b[12..16] == b"IHDR" {
+        return Some((u32::from_be_bytes([b[16],b[17],b[18],b[19]]), u32::from_be_bytes([b[20],b[21],b[22],b[23]])));
+    }
+    if b.len() >= 4 && b.starts_with(&[0xff, 0xd8, 0xff]) {
+        let mut i = 2usize;
+        while i + 9 < b.len() {
+            if b[i] != 0xff { return None; }
+            let mk = b[i + 1];
+            if mk == 0xd9 || mk == 0xda { return None; }
+            if matches!(mk, 0xc0 | 0xc1 | 0xc2) {
+                return Some((u16::from_be_bytes([b[i+7],b[i+8]]) as u32, u16::from_be_bytes([b[i+5],b[i+6]]) as u32));
+            }
+            let len = u16::from_be_bytes([b[i+2],b[i+3]]) as usize;
+            if len < 2 { return None; }
+            i += 2 + len;
+        }
+        return None;
+    }
+    if b.len() >= 30 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        if &b[12..16] == b"VP8X" {
+            let w = 1 + u32::from_le_bytes([b[24],b[25],b[26],0]);
+            let h = 1 + u32::from_le_bytes([b[27],b[28],b[29],0]);
+            return Some((w, h));
+        }
+        if &b[12..16] == b"VP8L" && b[20] == 0x2f {
+            let bits = u32::from_le_bytes([b[21],b[22],b[23],b[24]]);
+            return Some((1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff)));
+        }
+        if &b[12..16] == b"VP8 " && &b[23..26] == b"\x9d\x01\x2a" {
+            return Some(((u16::from_le_bytes([b[26],b[27]]) & 0x3fff) as u32, (u16::from_le_bytes([b[28],b[29]]) & 0x3fff) as u32));
+        }
+    }
+    None
+}
+
+fn check_image(b: &[u8], rel: &str) -> Result<(), String> {
+    if b.len() < MIN_IMG_BYTES {
+        return Err(format!("Screenshot '{}' too small ({} < {} bytes).", rel, b.len(), MIN_IMG_BYTES));
+    }
+    let (w, h) = image_dims(b).ok_or_else(|| format!("Screenshot '{}' is not valid PNG/JPEG/WebP.", rel))?;
+    if w < MIN_IMG_W || h < MIN_IMG_H {
+        return Err(format!("Screenshot '{}' dimensions {}x{} below minimum {}x{}.", rel, w, h, MIN_IMG_W, MIN_IMG_H));
+    }
+    Ok(())
+}
+
+fn parse_spec(spec: &str) -> Result<(&str, &str), String> {
+    let (rel, sha) = spec.strip_prefix("file:")
+        .and_then(|r| r.split_once("#sha256:"))
+        .ok_or_else(|| format!("Expected file:<rel>#sha256:<64hex>, got '{}'.", spec))?;
+    validate_rel(rel)?;
+    if !is_hex(sha, 64) { return Err(format!("Bad SHA-256 in '{}'.", spec)); }
+    Ok((rel, sha))
+}
+
+fn hash_file(dir: &Path, rel: &str, expect_img: bool) -> Result<(String, String, Vec<u8>), String> {
+    let bytes = read_project_file(dir, rel)?;
+    if expect_img { check_image(&bytes, rel)?; }
+    let sha = sha256_bytes(&bytes);
+    Ok((format!("file:{}#sha256:{}", rel, sha), sha, bytes))
+}
+
+fn verify_file(dir: &Path, spec: &str, expect_img: bool) -> Result<(String, Vec<u8>), String> {
+    let (rel, exp) = parse_spec(spec)?;
+    let bytes = read_project_file(dir, rel)?;
+    if expect_img { check_image(&bytes, rel)?; }
+    let got = sha256_bytes(&bytes);
+    if got != exp { return Err(format!("SHA-256 mismatch for '{}' (expected {}, got {}).", rel, exp, got)); }
+    Ok((got, bytes))
+}
+
+fn validate_manifest(dir: &Path, spec: &str) -> Result<(String, BTreeSet<String>), String> {
+    let (msha, mbytes) = verify_file(dir, spec, false)?;
+    let text = std::str::from_utf8(&mbytes).map_err(|_| "Manifest must be UTF-8 JSON.".to_string())?;
+    let val = json::parse(text).map_err(|e| format!("Invalid manifest JSON: {}", e))?;
+    let files = val.get("files").and_then(|x| x.as_arr()).ok_or("Manifest missing 'files' array.")?;
+    if files.is_empty() { return Err("Manifest 'files' must not be empty.".into()); }
+    let mut seen = BTreeSet::new();
+    let mut hashes = BTreeSet::new();
+    hashes.insert(msha.clone());
+    for entry in files {
+        let p = jstr(entry, "path");
+        let s = jstr(entry, "sha256");
+        validate_rel(p)?;
+        if !is_hex(s, 64) { return Err(format!("Manifest entry '{}' has invalid sha256.", p)); }
+        if !seen.insert(p.to_string()) { return Err(format!("Duplicate path '{}' in manifest.", p)); }
+        let b = read_project_file(dir, p)?;
+        let got = sha256_bytes(&b);
+        if got != s { return Err(format!("Manifest file '{}' modified (expected {}, got {}).", p, s, got)); }
+        hashes.insert(got);
+    }
+    Ok((msha, hashes))
+}
+
+fn parse_json_obj(bytes: &[u8], label: &str) -> Result<Value, String> {
+    let s = std::str::from_utf8(bytes).map_err(|_| format!("{} must be UTF-8 JSON.", label))?;
+    let v = json::parse(s).map_err(|e| format!("Invalid {} JSON: {}", label, e))?;
+    if v.as_obj().is_none() { return Err(format!("{} must be a JSON object.", label)); }
+    Ok(v)
+}
+
+fn check_interactions_json(bytes: &[u8]) -> Result<(), String> {
+    let v = parse_json_obj(bytes, "interactions")?;
+    if jarr_len(&v, "steps") < 2 || !jbool(&v, "completed") || v.get("dummyControlsFound").and_then(|x| x.as_i64()) != Some(0) {
+        return Err("interactions JSON requires steps(>=2), completed=true, dummyControlsFound=0.".into());
+    }
+    Ok(())
+}
+fn check_a11y_json(bytes: &[u8]) -> Result<(), String> {
+    let v = parse_json_obj(bytes, "keyboard_a11y")?;
+    if jarr_len(&v, "checks") < 2 || !jbool(&v, "passed") {
+        return Err("keyboard_a11y JSON requires checks(>=2) and passed=true.".into());
+    }
+    Ok(())
+}
+fn check_review_json(bytes: &[u8]) -> Result<(), String> {
+    let v = parse_json_obj(bytes, "review_artifact")?;
+    if !jbool(&v, "uncoached") || jstr(&v, "visual") != "pass" || jstr(&v, "usefulness") != "pass"
+        || jstr(&v, "design") != "pass" || jarr_len(&v, "observations") < 2
+    {
+        return Err("review_artifact JSON requires uncoached=true, visual/usefulness/design='pass', observations(>=2).".into());
+    }
+    Ok(())
+}
+fn check_cold_run_json(bytes: &[u8]) -> Result<(), String> {
+    let v = parse_json_obj(bytes, "cold_run")?;
+    if !jbool(&v, "coldStart") || v.get("exitCode").and_then(|x| x.as_i64()) != Some(0) || jarr_len(&v, "steps") < 1 {
+        return Err("cold_run JSON requires coldStart=true, exitCode=0, steps(>=1).".into());
+    }
+    Ok(())
+}
+
+fn parse_space_kv(body: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut m = BTreeMap::new();
+    for tok in body.split_whitespace() {
+        let (k, v) = tok.split_once('=').ok_or_else(|| format!("Bad token '{}'.", tok))?;
+        if k.is_empty() || v.is_empty() || m.contains_key(k) { return Err(format!("Bad/dup key '{}'.", k)); }
+        m.insert(k.into(), v.into());
+    }
+    Ok(m)
+}
+
+fn parse_kv_block(text: &str, marker: &str, allow_obs: bool) -> Result<BTreeMap<String, String>, String> {
+    let (body, _) = goal::strip_sig(text);
+    let mut lines = body.lines();
+    let first = lines.next().unwrap_or("").trim();
+    if first != marker { return Err(format!("Expected '{}', got '{}'.", marker, first)); }
+    let mut m = BTreeMap::new();
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() { continue; }
+        if allow_obs && t.starts_with("Observed: ") { break; }
+        let (k, v) = t.split_once('=').ok_or_else(|| format!("Malformed line '{}'.", t))?;
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty() || v.is_empty() || m.contains_key(k) || !k.bytes().all(|b| b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_') {
+            return Err(format!("Invalid/dup key '{}'.", k));
+        }
+        m.insert(k.into(), v.into());
+    }
+    Ok(m)
+}
+
+pub fn parse_profiles(g: &ProjectGraph) -> ParsedProfiles {
+    let mut p = ParsedProfiles {
+        required: BTreeSet::new(), active: BTreeMap::new(), malformed: Vec::new(),
+        rebound: Vec::new(), human_key: String::new(), planners: BTreeSet::new(),
+    };
+    for ev in &g.events {
+        let (body, _) = goal::strip_sig(&ev.text);
+        match ev.op.as_str() {
+            "authority" => {
+                if let Some((first, _)) = body.split_once("\nLabel: ") {
+                    if let Some(pk) = first.strip_prefix("human ") {
+                        if is_hex(pk, 64) { p.human_key = pk.into(); p.planners.remove(pk); }
+                    }
+                }
+            }
+            "planner" => {
+                if let Some((first, _)) = body.split_once("\nLabel: ") {
+                    if let Some(pk) = first.strip_prefix("grant ") {
+                        if is_hex(pk, 64) && pk != p.human_key { p.planners.insert(pk.into()); }
+                    }
+                } else if let Some((first, _)) = body.split_once("\nReason: ") {
+                    if let Some(pk) = first.strip_prefix("revoke ") { p.planners.remove(pk); }
+                }
+            }
+            "decision" => {
+                let line = body.lines().next().unwrap_or("").trim();
+                if let Some(rest) = line.strip_prefix("[profile-required:") {
+                    match rest.strip_suffix(']') {
+                        Some(PROFILE_UX_V1) => { p.required.insert(PROFILE_UX_V1.into()); }
+                        _ => p.malformed.push((ev.seq, "Invalid profile-required marker.".into())),
+                    }
+                } else if let Some(rest) = line.strip_prefix("[profile:ux/v1] ") {
+                    let res = (|| -> Result<UxProfile, String> {
+                        let kv = parse_space_kv(rest)?;
+                        let gid = kv.get("goal").cloned().ok_or("missing goal")?;
+                        let cand = kv.get("candidate").cloned().ok_or("missing candidate")?;
+                        let man = kv.get("manifest").cloned().ok_or("missing manifest")?;
+                        if !is_hex(&gid, 32) || !valid_cand(&cand) { return Err("bad goal/candidate".into()); }
+                        let msha = parse_spec(&man)?.1.to_string();
+                        let mut gates = [String::new(),String::new(),String::new(),String::new(),String::new(),String::new()];
+                        for i in 0..6 {
+                            let v = kv.get(GATE_KEYS[i]).cloned().ok_or_else(|| format!("missing {}", GATE_KEYS[i]))?;
+                            if !is_hex(&v, 32) { return Err(format!("bad gate id {}", GATE_KEYS[i])); }
+                            gates[i] = v;
+                        }
+                        Ok(UxProfile {
+                            profile: PROFILE_UX_V1.into(), goal_id: gid, candidate: cand,
+                            manifest: man, manifest_sha: msha, profile_seq: ev.seq,
+                            candidate_seq: ev.seq, amended: false, gates,
+                        })
+                    })();
+                    match res {
+                        Ok(prof) => {
+                            if p.active.contains_key(&prof.goal_id) {
+                                p.rebound.push((ev.seq, prof.goal_id, "Profile rebinding prohibited; use goal profile amend.".into()));
+                            } else {
+                                p.active.insert(prof.goal_id.clone(), prof);
+                            }
+                        }
+                        Err(e) => p.malformed.push((ev.seq, format!("Malformed profile: {}", e))),
+                    }
+                } else if line.starts_with("[profile:") {
+                    p.malformed.push((ev.seq, "Unsupported or malformed [profile:] declaration.".into()));
+                } else if let Some(rest) = line.strip_prefix("[profile-amend:") {
+                    let Some((pn, kv_s)) = rest.split_once("] ") else {
+                        p.malformed.push((ev.seq, "Malformed profile-amend marker.".into())); continue;
+                    };
+                    if pn != PROFILE_UX_V1 { p.malformed.push((ev.seq, "Unknown profile in amend.".into())); continue; }
+                    let kv = match parse_space_kv(kv_s) { Ok(m) => m, Err(e) => { p.malformed.push((ev.seq, e)); continue; } };
+                    let (Some(gid), Some(sup), Some(cand), Some(man)) = (kv.get("goal"), kv.get("supersedes"), kv.get("candidate"), kv.get("manifest")) else {
+                        p.malformed.push((ev.seq, "profile-amend requires goal, supersedes, candidate, manifest.".into())); continue;
+                    };
+                    let Ok(sup_seq) = sup.parse::<u64>() else { p.malformed.push((ev.seq, "Bad supersedes seq.".into())); continue; };
+                    let Ok((_, msha)) = parse_spec(man) else { p.malformed.push((ev.seq, "Bad manifest spec.".into())); continue; };
+                    if !valid_cand(cand) { p.malformed.push((ev.seq, "Bad candidate.".into())); continue; }
+                    if let Some(cur) = p.active.get_mut(gid) {
+                        if cur.profile_seq != sup_seq {
+                            p.rebound.push((ev.seq, gid.clone(), format!("Amend supersedes #{}, expected #{}.", sup_seq, cur.profile_seq)));
+                        } else {
+                            cur.candidate = cand.clone();
+                            cur.manifest = man.clone();
+                            cur.manifest_sha = msha.into();
+                            cur.profile_seq = ev.seq;
+                            cur.candidate_seq = ev.seq;
+                            cur.amended = true;
+                        }
+                    } else {
+                        p.malformed.push((ev.seq, "profile-amend targets goal without active profile.".into()));
+                    }
+                } else if let Some(rest) = line.strip_prefix("[profile-candidate:") {
+                    let Some((pn, kv_s)) = rest.split_once("] ") else {
+                        p.malformed.push((ev.seq, "Malformed profile-candidate marker.".into())); continue;
+                    };
+                    if pn != PROFILE_UX_V1 { p.malformed.push((ev.seq, "Unknown profile in candidate.".into())); continue; }
+                    let kv = match parse_space_kv(kv_s) { Ok(m) => m, Err(e) => { p.malformed.push((ev.seq, e)); continue; } };
+                    let (Some(gid), Some(cand), Some(man)) = (kv.get("goal"), kv.get("candidate"), kv.get("manifest")) else {
+                        p.malformed.push((ev.seq, "profile-candidate requires goal, candidate, manifest.".into())); continue;
+                    };
+                    let Ok((_, msha)) = parse_spec(man) else { p.malformed.push((ev.seq, "Bad manifest spec.".into())); continue; };
+                    if !valid_cand(cand) { p.malformed.push((ev.seq, "Bad candidate.".into())); continue; }
+                    if let Some(cur) = p.active.get_mut(gid) {
+                        cur.candidate = cand.clone();
+                        cur.manifest = man.clone();
+                        cur.manifest_sha = msha.into();
+                        cur.candidate_seq = ev.seq;
+                    } else {
+                        p.malformed.push((ev.seq, "profile-candidate targets goal without active profile.".into()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+fn latest_ev<'a>(g: &'a ProjectGraph, tid: &str, marker: &str) -> Option<&'a RawEvent> {
+    g.events.iter().rev().find(|e| {
+        e.task == tid
+            && matches!(e.op.as_str(), "complete"|"approve"|"return"|"reopen")
+            && goal::strip_sig(&e.text).0.lines().next().map(|l| l.trim()) == Some(marker)
+    })
+}
+
+// Whole-project builder separation: ANY actor participating in ordinary tasks
+// (outside G3/G4/G5/G6/GOAL_ID), G1, G2, or submitting/completing gates cannot review/accept.
+fn builder_actors(g: &ProjectGraph, p: &UxProfile) -> BTreeSet<String> {
+    let exempt: BTreeSet<&str> = [p.goal_id.as_str(), p.gates[2].as_str(), p.gates[3].as_str(), p.gates[4].as_str(), p.gates[5].as_str()].into_iter().collect();
+    let mut b = BTreeSet::new();
+    for ev in &g.events {
+        if ev.task.is_empty() || ev.by.is_empty() { continue; }
+        let is_build_task = !exempt.contains(ev.task.as_str());
+        if (is_build_task && matches!(ev.op.as_str(), "claim"|"update"|"submit"|"complete"|"approve"))
+            || matches!(ev.op.as_str(), "submit"|"complete")
+        {
+            b.insert(ev.by.clone());
+        }
+    }
+    if let Some(gn) = g.nodes.get(&p.goal_id) {
+        if !gn.submitted_by.is_empty() { b.insert(gn.submitted_by.clone()); }
+        if !gn.completed_by.is_empty() { b.insert(gn.completed_by.clone()); }
+    }
+    b
+}
+
+pub fn validate_project_profiles(g: &ProjectGraph, cli_req: &[String], trust_human: Option<&str>, gaps: &mut Vec<Gap>) {
+    let parsed = parse_profiles(g);
+    let mut req = parsed.required.clone();
+    for r in cli_req { req.insert(r.clone()); }
+    // Always enforce when a profile is active, required, malformed, rebound, or trust_human is requested.
+    if req.is_empty() && parsed.active.is_empty() && parsed.malformed.is_empty() && parsed.rebound.is_empty() && trust_human.is_none() {
+        return;
+    }
+    for (seq, detail) in &parsed.malformed {
+        push_gap(gaps, "ux_profile_malformed", "", "", format!("{} (seq #{})", detail, seq));
+    }
+    for (seq, gid, detail) in &parsed.rebound {
+        push_gap(gaps, "ux_profile_rebound", gid, "", format!("{} (seq #{})", detail, seq));
+    }
+    if let Some(tpk) = trust_human {
+        if !is_hex(tpk, 64) || parsed.human_key != tpk {
+            push_gap(gaps, "ux_untrusted_authority", "", "", format!("Registered human authority '{}' does not match --trust-human.", if parsed.human_key.is_empty() { "(none)" } else { &parsed.human_key }));
+        }
+    } else if !parsed.active.is_empty() || !req.is_empty() {
+        push_gap(
+            gaps,
+            "ux_human_trust_unpinned",
+            "",
+            "",
+            "Human approval is unverified: no externally trusted human public key pinned via --trust-human or trustedHumanKey; in-log authority alone cannot prove human identity.".into(),
+        );
+    }
+    for name in &req {
+        if name != PROFILE_UX_V1 {
+            push_gap(gaps, "ux_profile_malformed", "", "", format!("Unknown required profile '{}'.", name));
+            continue;
+        }
+        let roots = g.root_goals();
+        if roots.is_empty() {
+            push_gap(gaps, "ux_profile_omitted", "", "", "Profile 'ux/v1' required but no root goal exists.".into());
+        }
+        for root in roots {
+            if !goal::is_parked_hold(&root.hold) && !parsed.active.contains_key(&root.id) {
+                push_gap(gaps, "ux_profile_omitted", &root.id, "", format!("Goal '{}' omits required profile 'ux/v1'.", root.title));
+            }
+        }
+    }
+    for prof in parsed.active.values() {
+        validate_one(g, &parsed, prof, trust_human, gaps);
+    }
+}
+
+pub fn human_auth_status(g: &ProjectGraph, cli_req: &[String], trust_human: Option<&str>) -> &'static str {
+    let parsed = parse_profiles(g);
+    let mut req = parsed.required.clone();
+    for r in cli_req { req.insert(r.clone()); }
+    if req.is_empty() && parsed.active.is_empty() && parsed.malformed.is_empty() && parsed.rebound.is_empty() {
+        return "not_applicable";
+    }
+    if parsed.human_key.is_empty() {
+        return "unauthenticated_missing_sig";
+    }
+    let Some(tpk) = trust_human else {
+        return "untrusted_no_anchor";
+    };
+    if !is_hex(tpk, 64) || parsed.human_key != tpk {
+        return "key_mismatch";
+    }
+    for p in parsed.active.values() {
+        for idx in [3usize, 5usize] {
+            let ok = g.nodes.get(&p.gates[idx]).is_some_and(|gn| {
+                gn.approved_sig_role == "human" && gn.approved_sig_pk == parsed.human_key
+            });
+            if !ok {
+                return "unauthenticated_missing_sig";
+            }
+        }
+    }
+    "cryptographically_verified_against_pinned_key"
+}
+
+fn check_receipt_common(
+    p: &UxProfile, gn: &goal::Node, ev: &RawEvent, gname: &str, kv: &BTreeMap<String, String>,
+    upstream_done_seq: u64, gaps: &mut Vec<Gap>,
+    ev_ok: &mut bool, cand_ok: &mut bool,
+) {
+    if ev.seq <= gn.last_reopen_seq || ev.seq <= gn.last_return_seq || ev.seq <= gn.invalidated_by {
+        *ev_ok = false;
+        push_gap(gaps, "ux_stale_evidence", &gn.id, &p.goal_id, format!("{} receipt predates reopen/return/invalidation.", gname));
+    }
+    if upstream_done_seq > 0 && ev.seq <= upstream_done_seq {
+        *cand_ok = false;
+        push_gap(gaps, "ux_stale_downstream_gate", &gn.id, &p.goal_id, format!("{} receipt (#{}) predates upstream completion (#{}).", gname, ev.seq, upstream_done_seq));
+    }
+    if kv.get("goal").map(String::as_str) != Some(p.goal_id.as_str()) || kv.get("gate").map(String::as_str) != Some(gname) {
+        *ev_ok = false;
+        push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, format!("{} goal/gate field mismatch.", gname));
+    }
+    if kv.get("candidate").map(String::as_str) != Some(p.candidate.as_str())
+        || kv.get("manifest_sha256").map(String::as_str) != Some(p.manifest_sha.as_str())
+        || ev.seq < p.candidate_seq
+    {
+        *cand_ok = false;
+        push_gap(gaps, "ux_stale_candidate", &gn.id, &p.goal_id, format!("{} does not match current candidate/manifest '{}'.", gname, p.candidate));
+    }
+    let rec_pseq = kv.get("profile_seq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    if rec_pseq != p.profile_seq {
+        *cand_ok = false;
+        let kind = if p.amended { "ux_amendment_unacknowledged" } else { "ux_stale_candidate" };
+        push_gap(gaps, kind, &gn.id, &p.goal_id, format!("{} cites profile_seq #{}, expected #{}.", gname, rec_pseq, p.profile_seq));
+    }
+}
+
+fn validate_one(g: &ProjectGraph, parsed: &ParsedProfiles, p: &UxProfile, trust_human: Option<&str>, gaps: &mut Vec<Gap>) {
+    let (mut order_ok, mut man_ok, mut ev_ok, mut indep_ok, mut auth_ok, mut cand_ok, mut verd_ok) = (true,true,true,true,true,true,true);
+    let Some(goal_n) = g.nodes.get(&p.goal_id) else {
+        push_gap(gaps, "ux_missing_gate", &p.goal_id, "", "Profiled goal missing.".into());
+        return;
+    };
+    if parsed.human_key.is_empty() || trust_human != Some(parsed.human_key.as_str()) {
+        auth_ok = false;
+        if parsed.human_key.is_empty() {
+            push_gap(gaps, "ux_human_unauthenticated", &p.goal_id, "", "No cryptographic human authority registered via rattletassk authority.".into());
+        }
+    }
+    let mut b_hashes = match validate_manifest(&g.target_dir, &p.manifest) {
+        Ok((_, hs)) => hs,
+        Err(e) => { man_ok = false; push_gap(gaps, "ux_candidate_modified", &p.goal_id, "", format!("Manifest check failed: {}", e)); BTreeSet::new() }
+    };
+
+    // Check 6 distinct gates, root linkage, parked/incomplete, and strict dependency chain G2->G1..G6->G5.
+    let mut seen = BTreeSet::new();
+    for i in 0..6 {
+        let (gname, gid) = (GATE_NAMES[i], &p.gates[i]);
+        if !seen.insert(gid.as_str()) {
+            order_ok = false; push_gap(gaps, "ux_missing_gate", gid, &p.goal_id, format!("Duplicate gate id for {}.", gname)); continue;
+        }
+        let Some(gn) = g.nodes.get(gid) else {
+            order_ok = false; push_gap(gaps, "ux_missing_gate", gid, &p.goal_id, format!("Missing gate {}.", gname)); continue;
+        };
+        if matches!(i, 2|3|5) && !gn.milestone {
+            order_ok = false; push_gap(gaps, "ux_gate_order_invalid", gid, &p.goal_id, format!("Gate {} must be a signed milestone.", gname));
+        }
+        if !goal_n.needs.iter().any(|d| d == gid) {
+            order_ok = false; push_gap(gaps, "ux_unlinked_gate", gid, &p.goal_id, format!("Gate {} unlinked from goal.", gname));
+        }
+        if i > 0 && !gn.needs.iter().any(|d| d == &p.gates[i - 1]) {
+            order_ok = false; push_gap(gaps, "ux_gate_order_invalid", gid, &p.goal_id, format!("Gate {} missing dependency on {}.", gname, GATE_NAMES[i - 1]));
+        }
+        if goal::is_parked_hold(&gn.hold) {
+            order_ok = false; push_gap(gaps, "ux_parked_gate", gid, &p.goal_id, format!("Required gate {} is parked.", gname));
+        } else if !gn.done || !gn.hold.is_empty() {
+            order_ok = false; push_gap(gaps, "ux_gate_incomplete", gid, &p.goal_id, format!("Required gate {} is incomplete/held.", gname));
+        }
+    }
+
+    let builders = builder_actors(g, p);
+    let done_seq = |i: usize| g.nodes.get(&p.gates[i]).map(|n| n.done_seq).unwrap_or(0);
+    for i in 1..6 {
+        let (prev_s, cur_s) = (done_seq(i - 1), done_seq(i));
+        if prev_s > 0 && cur_s > 0 && cur_s <= prev_s {
+            cand_ok = false;
+            push_gap(gaps, "ux_stale_downstream_gate", &p.gates[i], &p.goal_id, format!("{} (#{}) is not strictly newer than {} (#{}).", GATE_NAMES[i], cur_s, GATE_NAMES[i-1], prev_s));
+        }
+    }
+
+    // G1: pre-design
+    if let Some(gn) = g.nodes.get(&p.gates[0]) {
+        match latest_ev(g, &gn.id, "[ux-evidence:ux/v1]") {
+            None => { ev_ok = false; push_gap(gaps, "ux_missing_evidence", &gn.id, &p.goal_id, "pre-design missing receipt.".into()); }
+            Some(ev) => match parse_kv_block(&ev.text, "[ux-evidence:ux/v1]", true) {
+                Err(e) => { ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, e); }
+                Ok(kv) => {
+                    check_receipt_common(p, gn, ev, "pre-design", &kv, 0, gaps, &mut ev_ok, &mut cand_ok);
+                    let alts: BTreeSet<String> = kv.get("alternatives").map(|v| split_csv(v).into_iter().filter(|x| !is_placeholder(x)).map(|x| x.to_ascii_lowercase()).collect()).unwrap_or_default();
+                    let ok_f = |k: &str| kv.get(k).map(|v| { let xs = split_csv(v); !xs.is_empty() && !xs.iter().any(|x| is_placeholder(x)) }).unwrap_or(false);
+                    if !ok_f("references") || alts.len() < 2 || !ok_f("workflows") || !ok_f("failure_states") {
+                        ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, "pre-design needs references, >=2 distinct alternatives, workflows, failure_states.".into());
+                    }
+                    match kv.get("artifact").map(|s| verify_file(&g.target_dir, s, false)) {
+                        Some(Ok((h, _))) => { b_hashes.insert(h); }
+                        _ => { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "pre-design artifact missing/invalid/tampered.".into()); }
+                    }
+                }
+            },
+        }
+    }
+
+    // G2: implementation
+    if let Some(gn) = g.nodes.get(&p.gates[1]) {
+        match latest_ev(g, &gn.id, "[ux-evidence:ux/v1]") {
+            None => { ev_ok = false; push_gap(gaps, "ux_missing_evidence", &gn.id, &p.goal_id, "implementation missing receipt.".into()); }
+            Some(ev) => match parse_kv_block(&ev.text, "[ux-evidence:ux/v1]", true) {
+                Err(e) => { ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, e); }
+                Ok(kv) => {
+                    check_receipt_common(p, gn, ev, "implementation", &kv, done_seq(0), gaps, &mut ev_ok, &mut cand_ok);
+                    let mut sh = BTreeSet::new();
+                    let shots = kv.get("screenshots").map(|s| split_csv(s)).unwrap_or_default();
+                    if shots.is_empty() { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "implementation missing screenshots.".into()); }
+                    for s in &shots {
+                        match verify_file(&g.target_dir, s, true) {
+                            Ok((h, _)) => { sh.insert(h.clone()); b_hashes.insert(h); }
+                            Err(e) => { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, e); }
+                        }
+                    }
+                    let mut ih = String::new();
+                    match kv.get("interactions").map(|s| verify_file(&g.target_dir, s, false)) {
+                        Some(Ok((h, b))) => {
+                            if let Err(e) = check_interactions_json(&b) { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, e); }
+                            if sh.contains(&h) { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "interactions duplicates screenshot.".into()); }
+                            ih = h.clone(); b_hashes.insert(h);
+                        }
+                        _ => { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "interactions artifact invalid.".into()); }
+                    }
+                    match kv.get("keyboard_a11y").map(|s| verify_file(&g.target_dir, s, false)) {
+                        Some(Ok((h, b))) => {
+                            if let Err(e) = check_a11y_json(&b) { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, e); }
+                            if sh.contains(&h) || h == ih { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "keyboard_a11y duplicates another artifact.".into()); }
+                            b_hashes.insert(h);
+                        }
+                        _ => { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "keyboard_a11y artifact invalid.".into()); }
+                    }
+                }
+            },
+        }
+    }
+
+    // G3: independent-review (planner-signed, distinct from builders and human)
+    let mut rev_sha = String::new();
+    let (mut rev_actor, mut rev_pk) = (String::new(), String::new());
+    if let Some(gn) = g.nodes.get(&p.gates[2]) {
+        rev_actor = gn.approved_by.clone();
+        rev_pk = gn.approved_sig_pk.clone();
+        if gn.approved_by.is_empty() || builders.contains(&gn.approved_by) || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer) {
+            indep_ok = false; push_gap(gaps, "ux_review_not_independent", &gn.id, &p.goal_id, "Reviewer is missing, mismatched, or participated in building tasks.".into());
+        }
+        if gn.approved_sig_role != "planner" || !parsed.planners.contains(&gn.approved_sig_pk) || gn.approved_sig_pk == parsed.human_key {
+            auth_ok = false; push_gap(gaps, "ux_review_unauthenticated", &gn.id, &p.goal_id, "independent-review requires active planner Ed25519 signature distinct from human key.".into());
+        }
+        match latest_ev(g, &gn.id, "[ux-review:ux/v1]") {
+            None => { ev_ok = false; push_gap(gaps, "ux_missing_evidence", &gn.id, &p.goal_id, "independent-review missing receipt.".into()); }
+            Some(ev) => match parse_kv_block(&ev.text, "[ux-review:ux/v1]", false) {
+                Err(e) => { ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, e); }
+                Ok(kv) => {
+                    check_receipt_common(p, gn, ev, "independent-review", &kv, done_seq(1), gaps, &mut ev_ok, &mut cand_ok);
+                    if kv.get("verdict").map(String::as_str) != Some("pass") {
+                        verd_ok = false; push_gap(gaps, "ux_review_failed", &gn.id, &p.goal_id, "independent-review verdict is not pass.".into());
+                    }
+                    match kv.get("review_artifact").map(|s| verify_file(&g.target_dir, s, false)) {
+                        Some(Ok((h, b))) => {
+                            if let Err(e) = check_review_json(&b) { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, e); }
+                            if b_hashes.contains(&h) { indep_ok = false; push_gap(gaps, "ux_review_not_independent", &gn.id, &p.goal_id, "review_artifact duplicates builder/manifest hash.".into()); }
+                            rev_sha = h;
+                        }
+                        _ => { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "review_artifact invalid.".into()); }
+                    }
+                }
+            },
+        }
+    }
+
+    // G4: human-acceptance (human-signed, distinct from builders and reviewer)
+    let mut usr_actor = String::new();
+    let mut usr_pk = String::new();
+    if let Some(gn) = g.nodes.get(&p.gates[3]) {
+        usr_actor = gn.approved_by.clone();
+        usr_pk = gn.approved_sig_pk.clone();
+        if gn.approved_by.is_empty() || builders.contains(&gn.approved_by) || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer) {
+            indep_ok = false; push_gap(gaps, "ux_verdict_not_independent", &gn.id, &p.goal_id, "Human acceptance actor missing, mismatched, or participated in building tasks.".into());
+        }
+        if gn.approved_sig_role != "human" || parsed.human_key.is_empty() || gn.approved_sig_pk != parsed.human_key {
+            auth_ok = false; push_gap(gaps, "ux_human_unauthenticated", &gn.id, &p.goal_id, "human-acceptance requires verified human Ed25519 signature.".into());
+        }
+        match latest_ev(g, &gn.id, "[ux-verdict:ux/v1]") {
+            None => { ev_ok = false; push_gap(gaps, "ux_missing_evidence", &gn.id, &p.goal_id, "human-acceptance missing receipt.".into()); }
+            Some(ev) => match parse_kv_block(&ev.text, "[ux-verdict:ux/v1]", false) {
+                Err(e) => { ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, e); }
+                Ok(kv) => {
+                    check_receipt_common(p, gn, ev, "human-acceptance", &kv, done_seq(2), gaps, &mut ev_ok, &mut cand_ok);
+                    if kv.get("verdict").map(String::as_str) != Some("accept") {
+                        verd_ok = false; push_gap(gaps, "ux_verdict_rejected", &gn.id, &p.goal_id, "human-acceptance did not accept.".into());
+                    }
+                    if rev_sha.is_empty() || kv.get("review_sha256").map(String::as_str) != Some(rev_sha.as_str()) {
+                        cand_ok = false; push_gap(gaps, "ux_stale_downstream_gate", &gn.id, &p.goal_id, "human-acceptance review_sha256 does not bind current G3 review artifact.".into());
+                    }
+                    if !kv.get("rationale").is_some_and(|r| r.len() >= 16 && !is_placeholder(r)) {
+                        ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, "human-acceptance requires >=16 char non-placeholder rationale.".into());
+                    }
+                    if let Some(sp) = kv.get("artifact") {
+                        if verify_file(&g.target_dir, sp, false).is_err() {
+                            ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "human-acceptance artifact invalid.".into());
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if (!rev_actor.is_empty() && rev_actor == usr_actor) || (!rev_pk.is_empty() && rev_pk == usr_pk) {
+        indep_ok = false;
+        push_gap(gaps, "ux_roles_not_distinct", &p.goal_id, "", "independent-review and human-acceptance must use distinct actors and keys.".into());
+    }
+
+    // G5: cold-run
+    let mut cold_sha = String::new();
+    if let Some(gn) = g.nodes.get(&p.gates[4]) {
+        match latest_ev(g, &gn.id, "[ux-evidence:ux/v1]") {
+            None => { ev_ok = false; push_gap(gaps, "ux_missing_evidence", &gn.id, &p.goal_id, "cold-run missing receipt.".into()); }
+            Some(ev) => match parse_kv_block(&ev.text, "[ux-evidence:ux/v1]", true) {
+                Err(e) => { ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, e); }
+                Ok(kv) => {
+                    check_receipt_common(p, gn, ev, "cold-run", &kv, done_seq(3), gaps, &mut ev_ok, &mut cand_ok);
+                    match kv.get("artifact").map(|s| verify_file(&g.target_dir, s, false)) {
+                        Some(Ok((h, b))) => {
+                            if let Err(e) = check_cold_run_json(&b) { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, e); }
+                            if b_hashes.contains(&h) || h == rev_sha { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "cold-run artifact duplicates earlier hash.".into()); }
+                            cold_sha = h;
+                        }
+                        _ => { ev_ok = false; push_gap(gaps, "ux_artifact_invalid", &gn.id, &p.goal_id, "cold-run artifact invalid.".into()); }
+                    }
+                }
+            },
+        }
+    }
+
+    // G6: shipment (human-signed acknowledgment bound to cold-run)
+    if let Some(gn) = g.nodes.get(&p.gates[5]) {
+        if gn.approved_by.is_empty() || builders.contains(&gn.approved_by) || (!gn.reviewer.is_empty() && gn.approved_by != gn.reviewer) {
+            indep_ok = false; push_gap(gaps, "ux_verdict_not_independent", &gn.id, &p.goal_id, "Shipment actor missing, mismatched, or participated in building.".into());
+        }
+        if gn.approved_sig_role != "human" || parsed.human_key.is_empty() || gn.approved_sig_pk != parsed.human_key {
+            auth_ok = false; push_gap(gaps, "ux_human_unauthenticated", &gn.id, &p.goal_id, "shipment requires verified human Ed25519 signature.".into());
+        }
+        match latest_ev(g, &gn.id, "[ux-ship:ux/v1]") {
+            None => { ev_ok = false; push_gap(gaps, "ux_missing_evidence", &gn.id, &p.goal_id, "shipment missing receipt.".into()); }
+            Some(ev) => match parse_kv_block(&ev.text, "[ux-ship:ux/v1]", false) {
+                Err(e) => { ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, e); }
+                Ok(kv) => {
+                    check_receipt_common(p, gn, ev, "shipment", &kv, done_seq(4), gaps, &mut ev_ok, &mut cand_ok);
+                    if kv.get("verdict").map(String::as_str) != Some("acknowledge") {
+                        verd_ok = false; push_gap(gaps, "ux_shipment_held", &gn.id, &p.goal_id, "shipment not acknowledged.".into());
+                    }
+                    if cold_sha.is_empty() || kv.get("cold_run_sha256").map(String::as_str) != Some(cold_sha.as_str()) {
+                        cand_ok = false; push_gap(gaps, "ux_stale_downstream_gate", &gn.id, &p.goal_id, "shipment cold_run_sha256 does not bind current G5 artifact.".into());
+                    }
+                    if !kv.get("rationale").is_some_and(|r| r.len() >= 16 && !is_placeholder(r)) {
+                        ev_ok = false; push_gap(gaps, "ux_invalid_evidence", &gn.id, &p.goal_id, "shipment requires >=16 char non-placeholder rationale.".into());
+                    }
+                }
+            },
+        }
+    }
+
+    if goal_n.done {
+        let gsig_ok = (goal_n.approved_sig_role == "planner" && parsed.planners.contains(&goal_n.approved_sig_pk))
+            || (goal_n.approved_sig_role == "human" && !parsed.human_key.is_empty() && goal_n.approved_sig_pk == parsed.human_key);
+        if !gsig_ok {
+            auth_ok = false; push_gap(gaps, "ux_review_unauthenticated", &p.goal_id, "", "Root goal approval requires verified planner or human Ed25519 signature.".into());
+        }
+        if goal_n.approved_by.is_empty() || builders.contains(&goal_n.approved_by) {
+            indep_ok = false; push_gap(gaps, "ux_review_not_independent", &p.goal_id, "", "Root goal approver participated in building.".into());
+        }
+        if goal_n.done_seq < p.candidate_seq || goal_n.done_seq < p.profile_seq || goal_n.done_seq < done_seq(5) {
+            cand_ok = false; push_gap(gaps, "ux_stale_goal_approval", &p.goal_id, "", "Root goal approval predates candidate/profile/shipment.".into());
+        }
+    }
+    if !rules::ux_profile_verified(true, order_ok, man_ok, ev_ok, indep_ok, auth_ok, cand_ok, verd_ok)
+        && !gaps.iter().any(|gp| gp.parent == p.goal_id || gp.task == p.goal_id)
+    {
+        push_gap(gaps, "ux_profile_malformed", &p.goal_id, "", "ux/v1 contract failed closed.".into());
+    }
+}
+
+pub fn profiles_to_json(g: &ProjectGraph) -> Value {
+    let parsed = parse_profiles(g);
+    let active: Vec<Value> = parsed.active.values().map(|p| {
+        let gates = (0..6).map(|i| (GATE_KEYS[i].to_string(), Value::Str(p.gates[i].clone()))).collect();
+        Value::Obj(vec![
+            ("profile".into(), Value::Str(p.profile.clone())),
+            ("goal".into(), Value::Str(p.goal_id.clone())),
+            ("candidate".into(), Value::Str(p.candidate.clone())),
+            ("manifest".into(), Value::Str(p.manifest.clone())),
+            ("profileSeq".into(), Value::Int(p.profile_seq as i64)),
+            ("candidateSeq".into(), Value::Int(p.candidate_seq as i64)),
+            ("amended".into(), Value::Bool(p.amended)),
+            ("gates".into(), Value::Obj(gates)),
+        ])
+    }).collect();
+    Value::Obj(vec![
+        ("verificationScope".into(), Value::Str(SCOPE_NOTE.into())),
+        ("humanAuthoritySet".into(), Value::Bool(!parsed.human_key.is_empty())),
+        ("planners".into(), Value::Int(parsed.planners.len() as i64)),
+        ("required".into(), Value::Arr(parsed.required.iter().map(|s| Value::Str(s.clone())).collect())),
+        ("active".into(), Value::Arr(active)),
+        ("malformed".into(), Value::Arr(parsed.malformed.iter().map(|(s,e)| Value::Obj(vec![("seq".into(),Value::Int(*s as i64)),("error".into(),Value::Str(e.clone()))])).collect())),
+        ("rebound".into(), Value::Arr(parsed.rebound.iter().map(|(s,g,e)| Value::Obj(vec![("seq".into(),Value::Int(*s as i64)),("goal".into(),Value::Str(g.clone())),("error".into(),Value::Str(e.clone()))])).collect())),
+    ])
+}
+
+// --- Shared CLI helpers ---
+
+fn parse_opts(args: &[String], vals: &[&str], bools: &[&str]) -> Result<(BTreeMap<String,String>, BTreeSet<String>), String> {
+    let (mut mv, mut mb, mut i) = (BTreeMap::new(), BTreeSet::new(), 0);
+    while i < args.len() {
+        let a = args[i].as_str();
+        if bools.contains(&a) { mb.insert(a.into()); i += 1; }
+        else if vals.contains(&a) {
+            if i + 1 >= args.len() { return Err(format!("Missing value for {}", a)); }
+            if mv.insert(a.into(), args[i+1].clone()).is_some() { return Err(format!("Duplicate option {}", a)); }
+            i += 2;
+        } else { return Err(format!("Unknown option '{}'.", a)); }
+    }
+    Ok((mv, mb))
+}
+fn need<'a>(m: &'a BTreeMap<String,String>, k: &str) -> Result<&'a str, String> {
+    m.get(k).map(String::as_str).ok_or_else(|| format!("Supply {}.", k))
+}
+fn auth_prefix(m: &BTreeMap<String,String>) -> Result<Vec<String>, String> {
+    match (m.get("--key"), m.get("--sig")) {
+        (Some(_), Some(_)) => Err("Use either --key or --sig, not both.".into()),
+        (Some(k), None) => Ok(vec!["--key".into(), k.clone()]),
+        (None, Some(s)) => Ok(vec!["--sig".into(), s.clone()]),
+        (None, None) => Ok(Vec::new()),
+    }
+}
+fn rt_call(dir: &Path, auth: &[String], by_agent: bool, actor: &str, head: &str, req: &str, tail: &[&str]) -> Result<String, String> {
+    let mut owned: Vec<String> = vec![if by_agent { "--agent" } else { "--by" }.into(), actor.into()];
+    owned.extend_from_slice(auth);
+    owned.extend(["--at".into(), head.into(), "--request".into(), req.into()]);
+    owned.extend(tail.iter().map(|s| s.to_string()));
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let out = rt::rt(&refs, Some(dir))?;
+    Ok(jstr(&json::parse(&out)?, "id").to_string())
+}
+fn find_prof(g: &ProjectGraph, goal_pref: &str) -> Result<(String, UxProfile), String> {
+    let gid = g.resolve_id(goal_pref)?;
+    let prof = parse_profiles(g).active.get(&gid).cloned().ok_or_else(|| format!("Goal {} has no active ux/v1 profile.", gid))?;
+    Ok((gid, prof))
+}
+fn require_clean_csv(raw: &str, field: &str, min: usize, distinct: bool) -> Result<String, String> {
+    if config::has_control_chars(raw) { return Err(format!("{} must not have control chars.", field)); }
+    let xs = split_csv(raw);
+    if xs.len() < min || xs.iter().any(|x| is_placeholder(x)) { return Err(format!("{} needs >={} non-placeholder items.", field, min)); }
+    if distinct && xs.iter().map(|x| x.to_ascii_lowercase()).collect::<BTreeSet<_>>().len() < min {
+        return Err(format!("{} needs >={} distinct items.", field, min));
+    }
+    Ok(xs.join(","))
+}
+
+fn replace_and_complete(dir: &Path, g: &ProjectGraph, gid: &str, worker: &str, base: &str, receipt: &str, obs: &str) -> Result<String, String> {
+    let (_, mut head, _) = rt::fetch_verify(dir)?;
+    let n = g.nodes.get(gid).cloned().ok_or("Gate missing.")?;
+    if n.done {
+        head = rt_call(dir, &[], false, worker, &head, &format!("{}.re", base), &["reopen", gid, "Replacing gate evidence; downstream gates invalidated."])?;
+        head = rt_call(dir, &[], true, worker, &head, &format!("{}.cl", base), &["claim", gid])?;
+    } else if n.owner != worker {
+        if !n.owner.is_empty() { return Err(format!("Gate {} claimed by '{}'.", gid, n.owner)); }
+        head = rt_call(dir, &[], true, worker, &head, &format!("{}.cl", base), &["claim", gid])?;
+    }
+    rt_call(dir, &[], true, worker, &head, &format!("{}.co", base), &["complete", gid, receipt, obs])
+}
+
+fn decide_signed_gate(
+    dir: &Path, g: &ProjectGraph, goal_id: &str, gid: &str,
+    actor: &str, auth: &[String], submit_by: Option<&str>, base: &str,
+    pass: bool, receipt: &str, fail_reason: &str,
+) -> Result<String, String> {
+    let (_, mut head, _) = rt::fetch_verify(dir)?;
+    let n = g.nodes.get(gid).cloned().ok_or("Gate missing.")?;
+    if pass {
+        if n.done {
+            head = rt_call(dir, &[], false, actor, &head, &format!("{}.re", base), &["reopen", gid, "Reopening gate for updated receipt."])?;
+        }
+        if n.submitted == 0 || n.done {
+            let sb = submit_by.ok_or("Supply --submit-by BUILDER.")?;
+            if !valid_actor(sb) || sb == actor { return Err("--submit-by must be valid and distinct from approver.".into()); }
+            if n.owner.is_empty() || n.done {
+                head = rt_call(dir, &[], true, sb, &head, &format!("{}.cl", base), &["claim", gid])?;
+            }
+            head = rt_call(dir, &[], true, sb, &head, &format!("{}.sb", base), &["submit", gid, "Submitted gate artifacts for signed review."])?;
+        }
+        rt_call(dir, auth, false, actor, &head, &format!("{}.ap", base), &["approve", gid, receipt])
+    } else {
+        if g.nodes.get(goal_id).is_some_and(|gn| gn.done) {
+            head = rt_call(dir, &[], false, actor, &head, &format!("{}.gr", base), &["reopen", goal_id, fail_reason])?;
+        }
+        if n.done {
+            rt_call(dir, &[], false, actor, &head, &format!("{}.re", base), &["reopen", gid, receipt])
+        } else {
+            if n.submitted == 0 {
+                let sb = submit_by.ok_or("Supply --submit-by BUILDER.")?;
+                if !valid_actor(sb) || sb == actor { return Err("--submit-by must be valid and distinct.".into()); }
+                if n.owner.is_empty() {
+                    head = rt_call(dir, &[], true, sb, &head, &format!("{}.cl", base), &["claim", gid])?;
+                }
+                head = rt_call(dir, &[], true, sb, &head, &format!("{}.sb", base), &["submit", gid, "Submitted gate artifacts for review."])?;
+            }
+            rt_call(dir, auth, false, actor, &head, &format!("{}.rt", base), &["return", gid, receipt])
+        }
+    }
+}
+
+pub fn cmd_profile(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("rattleproject goal profile — built-in ux/v1 profile\n  list\n  show SELECTOR [--json]\n  require SELECTOR --profile ux/v1 [--why TEXT] [--agent W]\n  apply SELECTOR GOAL_ID --profile ux/v1 --candidate ID@REV --manifest REL --reviewer ACTOR --user ACTOR [--key F|--sig PK:SIG] [--agent W]\n  candidate SELECTOR GOAL_ID --candidate ID@REV --manifest REL --reason TEXT [--key F|--sig PK:SIG] [--agent W]\n  amend SELECTOR GOAL_ID --supersedes SEQ --candidate ID@REV --manifest REL --reason TEXT [--key F|--sig PK:SIG] [--agent W]");
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "list" => {
+            println!("Built-in profile ux/v1 (structural/crypto receipts only; ordered G1..G6):\n  1. pre-design -> 2. implementation -> 3. independent-review (planner-signed milestone) -> 4. human-acceptance (human-signed milestone) -> 5. cold-run -> 6. shipment (human-signed milestone)");
+            Ok(())
+        }
+        "show" => {
+            if args.len() < 2 { return Err("Use: goal profile show SELECTOR [--json]".into()); }
+            let (entry, dir) = goal::resolve_target_dir(root, cfg, &args[1])?;
+            let g = goal::load_graph(&dir)?;
+            let doc = Value::Obj(vec![("project".into(), Value::Str(entry.rel)), ("profiles".into(), profiles_to_json(&g))]);
+            println!("{}", json::to_json_pretty(&doc));
+            Ok(())
+        }
+        "require" => {
+            if args.len() < 2 { return Err("Use: goal profile require SELECTOR --profile ux/v1 [--why TEXT] [--agent W]".into()); }
+            let (m, _) = parse_opts(&args[2..], &["--profile","--why","--agent"], &[])?;
+            if need(&m, "--profile")? != PROFILE_UX_V1 { return Err("Only ux/v1 supported.".into()); }
+            let why = m.get("--why").map(String::as_str).unwrap_or("Require built-in ux/v1 ordered gates and signed verdicts.");
+            if why.trim().is_empty() || config::has_control_chars(why) { return Err("Invalid --why.".into()); }
+            let (entry, dir) = goal::resolve_target_dir(root, cfg, &args[1])?;
+            let w = goal::ensure_worker(&dir, m.get("--agent").map(String::as_str))?;
+            let (_, head, _) = rt::fetch_verify(&dir)?;
+            let nh = rt_call(&dir, &[], true, &w, &head, &format!("{}.req", goal::req_prefix()), &["decision", "[profile-required:ux/v1]", why.trim()])?;
+            println!("Required ux/v1 in {} (head {})", entry.rel, nh);
+            Ok(())
+        }
+        "apply" => {
+            if args.len() < 3 { return Err("Missing SELECTOR GOAL_ID.".into()); }
+            let (m, _) = parse_opts(&args[3..], &["--profile","--candidate","--manifest","--reviewer","--user","--key","--sig","--agent"], &[])?;
+            if need(&m, "--profile")? != PROFILE_UX_V1 { return Err("Only ux/v1 supported.".into()); }
+            let cand = need(&m, "--candidate")?;
+            if !valid_cand(cand) { return Err("Invalid --candidate ID@REV.".into()); }
+            let (rev, usr) = (need(&m, "--reviewer")?, need(&m, "--user")?);
+            if !valid_actor(rev) || !valid_actor(usr) || rev == usr { return Err("Provide valid distinct --reviewer and --user actors.".into()); }
+            let auth = auth_prefix(&m)?;
+            let (entry, dir) = goal::resolve_target_dir(root, cfg, &args[1])?;
+            let (man_spec, _) = { let (sp, _, _) = hash_file(&dir, need(&m, "--manifest")?, false)?; validate_manifest(&dir, &sp)?; (sp, ()) };
+            let g = goal::load_graph(&dir)?;
+            let gid = g.resolve_id(&args[2])?;
+            let gn = g.nodes.get(&gid).cloned().ok_or("Goal missing.")?;
+            if !gn.milestone || gn.done { return Err("Target must be an unfinished goal/milestone.".into()); }
+            if parse_profiles(&g).active.contains_key(&gid) { return Err("Goal already has an active ux/v1 profile; rebinding refused (use amend).".into()); }
+            if !gn.reviewer.is_empty() && gn.reviewer != rev { return Err("Conflicting existing reviewer on goal.".into()); }
+            let w = goal::ensure_worker(&dir, m.get("--agent").map(String::as_str))?;
+            let base = goal::req_prefix();
+            let (_, mut head, _) = rt::fetch_verify(&dir)?;
+            if gn.reviewer.is_empty() {
+                head = rt_call(&dir, &auth, true, &w, &head, &format!("{}.gr", base), &["require", &gid, rev])?;
+            }
+            let defs: [(&str, bool, &str, &str, Option<&str>); 6] = [
+                ("g1", false, "[ux:pre-design] References, >=2 alternatives, workflows, failure states", "Structured [ux-evidence:ux/v1] receipt.", None),
+                ("g2", false, "[ux:implementation] Real screenshots (>=320x200), interactions, keyboard/a11y", "Structured [ux-evidence:ux/v1] receipt.", None),
+                ("g3", true,  "[ux:independent-review] Planner-signed uncoached review", "Structured [ux-review:ux/v1] receipt.", Some(rev)),
+                ("g4", true,  "[ux:human-acceptance] Human-signed acceptance verdict", "Structured [ux-verdict:ux/v1] receipt.", Some(usr)),
+                ("g5", false, "[ux:cold-run] Cold-run execution verification", "Structured [ux-evidence:ux/v1] receipt.", None),
+                ("g6", true,  "[ux:shipment] Human-signed shipment acknowledgment", "Structured [ux-ship:ux/v1] receipt.", Some(usr)),
+            ];
+            let mut ids: Vec<String> = Vec::new();
+            for (i, (tag, is_ms, title, crit, req_a)) in defs.iter().enumerate() {
+                let op = if *is_ms { "milestone" } else { "create" };
+                let use_auth: &[String] = if *is_ms { &auth } else { &[] };
+                let mut cmd: Vec<String> = vec!["--agent".into(), w.clone()];
+                cmd.extend_from_slice(use_auth);
+                cmd.extend(["--at".into(), head.clone(), "--request".into(), format!("{}.{}.c", base, tag), op.into(), (*title).into(), (*crit).into()]);
+                let out = rt::rt(&cmd.iter().map(String::as_str).collect::<Vec<_>>(), Some(&dir))?;
+                let ev = json::parse(&out)?;
+                let tid = jstr(&ev, "task").to_string();
+                head = jstr(&ev, "id").to_string();
+                head = rt_call(&dir, &[], true, &w, &head, &format!("{}.{}.p", base, tag), &["priority", &tid, "high"])?;
+                if let Some(a) = req_a {
+                    head = rt_call(&dir, use_auth, true, &w, &head, &format!("{}.{}.r", base, tag), &["require", &tid, a])?;
+                }
+                if i > 0 {
+                    head = rt_call(&dir, use_auth, true, &w, &head, &format!("{}.{}.ch", base, tag), &["needs", &tid, ids[i - 1].as_str()])?;
+                }
+                head = rt_call(&dir, &auth, true, &w, &head, &format!("{}.{}.n", base, tag), &["needs", &gid, &tid])?;
+                ids.push(tid);
+            }
+            let dec = format!(
+                "[profile:ux/v1] goal={} candidate={} manifest={} pre_design={} implementation={} independent_review={} human_acceptance={} cold_run={} shipment={}",
+                gid, cand, man_spec, ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]
+            );
+            head = rt_call(&dir, &[], true, &w, &head, &format!("{}.dec", base), &["decision", &dec, &format!("Bind ordered ux/v1 gates to goal {}.", &gid[..12])])?;
+            println!("Applied profile ux/v1 to {} in {} (candidate {}, head {})", gid, entry.rel, cand, head);
+            for i in 0..6 { println!("  {}: {}", GATE_NAMES[i], ids[i]); }
+            Ok(())
+        }
+        "candidate" | "amend" => {
+            let is_amend = args[0] == "amend";
+            if args.len() < 3 { return Err("Missing SELECTOR GOAL_ID.".into()); }
+            let vals: &[&str] = if is_amend { &["--supersedes","--candidate","--manifest","--reason","--key","--sig","--agent"] }
+                                else { &["--candidate","--manifest","--reason","--key","--sig","--agent"] };
+            let (m, _) = parse_opts(&args[3..], vals, &[])?;
+            let cand = need(&m, "--candidate")?;
+            if !valid_cand(cand) { return Err("Invalid --candidate ID@REV.".into()); }
+            let reason = need(&m, "--reason")?;
+            if reason.trim().is_empty() || config::has_control_chars(reason) { return Err("Invalid --reason.".into()); }
+            let auth = auth_prefix(&m)?;
+            let (entry, dir) = goal::resolve_target_dir(root, cfg, &args[1])?;
+            let (man_spec, _, _) = hash_file(&dir, need(&m, "--manifest")?, false)?;
+            validate_manifest(&dir, &man_spec)?;
+            let g = goal::load_graph(&dir)?;
+            let (gid, prof) = find_prof(&g, &args[2])?;
+            let dec = if is_amend {
+                let sup = need(&m, "--supersedes")?.parse::<u64>().map_err(|_| "Bad --supersedes seq.")?;
+                if sup != prof.profile_seq { return Err(format!("--supersedes {} does not match active profile_seq {}.", sup, prof.profile_seq)); }
+                format!("[profile-amend:ux/v1] goal={} supersedes={} candidate={} manifest={}", gid, sup, cand, man_spec)
+            } else {
+                format!("[profile-candidate:ux/v1] goal={} candidate={} manifest={}", gid, cand, man_spec)
+            };
+            let w = goal::ensure_worker(&dir, m.get("--agent").map(String::as_str))?;
+            let base = goal::req_prefix();
+            let (_, mut head, _) = rt::fetch_verify(&dir)?;
+            if g.nodes.get(&gid).is_some_and(|n| n.done) {
+                head = rt_call(&dir, &[], false, &w, &head, &format!("{}.re", base), &["reopen", &gid, &format!("Candidate/profile updated to {}: {}", cand, reason.trim())])?;
+            }
+            head = rt_call(&dir, &[], true, &w, &head, &format!("{}.up", base), &["decision", &dec, reason.trim()])?;
+            println!("{} {} in {} -> {} (head {})", if is_amend { "Amended" } else { "Updated candidate" }, gid, entry.rel, cand, head);
+            Ok(())
+        }
+        other => Err(format!("Unknown goal profile subcommand: {}", other)),
+    }
+}
+
+pub fn cmd_evidence(root: &Path, cfg: &Config, args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("rattleproject goal evidence — ordered ux/v1 receipts\n  pre-design | implementation | review | acceptance | cold-run | shipment SELECTOR GOAL_ID ...");
+        return Ok(());
+    }
+    if args.len() < 3 { return Err("Supply SUBCOMMAND SELECTOR GOAL_ID ...".into()); }
+    let sub = args[0].as_str();
+    let (entry, dir) = goal::resolve_target_dir(root, cfg, &args[1])?;
+    let g = goal::load_graph(&dir)?;
+    let (gid, prof) = find_prof(&g, &args[2])?;
+    let base = goal::req_prefix();
+    let hdr = |gate: &str, mark: &str, cand: &str| {
+        format!("{}\ngoal={}\ngate={}\ncandidate={}\nmanifest_sha256={}\nprofile_seq={}", mark, gid, gate, cand, prof.manifest_sha, prof.profile_seq)
+    };
+    match sub {
+        "pre-design" => {
+            let (m, _) = parse_opts(&args[3..], &["--candidate","--references","--alternatives","--workflows","--failure-states","--artifact","--agent"], &[])?;
+            let cand = need(&m, "--candidate")?;
+            if cand != prof.candidate { return Err("Candidate does not match active profile.".into()); }
+            let refs = require_clean_csv(need(&m, "--references")?, "--references", 1, false)?;
+            let alts = require_clean_csv(need(&m, "--alternatives")?, "--alternatives", 2, true)?;
+            let wfs = require_clean_csv(need(&m, "--workflows")?, "--workflows", 1, false)?;
+            let fails = require_clean_csv(need(&m, "--failure-states")?, "--failure-states", 1, false)?;
+            let (spec, _, _) = hash_file(&dir, need(&m, "--artifact")?, false)?;
+            let w = goal::ensure_worker(&dir, m.get("--agent").map(String::as_str))?;
+            let rec = format!("{}\nreferences={}\nalternatives={}\nworkflows={}\nfailure_states={}\nartifact={}", hdr("pre-design","[ux-evidence:ux/v1]",cand), refs, alts, wfs, fails, spec);
+            let h = replace_and_complete(&dir, &g, &prof.gates[0], &w, &base, &rec, &format!("Hashed pre-design artifact for {}.", cand))?;
+            println!("Recorded pre-design on {} in {} (head {})", prof.gates[0], entry.rel, h);
+            Ok(())
+        }
+        "implementation" => {
+            let (m, _) = parse_opts(&args[3..], &["--candidate","--screenshots","--interactions","--keyboard-a11y","--agent"], &[])?;
+            let cand = need(&m, "--candidate")?;
+            if cand != prof.candidate { return Err("Candidate does not match active profile.".into()); }
+            let shots = split_csv(need(&m, "--screenshots")?);
+            if shots.is_empty() { return Err("Supply >=1 screenshot.".into()); }
+            let (mut sspecs, mut shashes) = (Vec::new(), BTreeSet::new());
+            for s in &shots { let (sp, sh, _) = hash_file(&dir, s, true)?; shashes.insert(sh); sspecs.push(sp); }
+            let (isp, ish, ib) = hash_file(&dir, need(&m, "--interactions")?, false)?;
+            check_interactions_json(&ib)?;
+            if shashes.contains(&ish) { return Err("interactions duplicates screenshot.".into()); }
+            let (asp, ash, ab) = hash_file(&dir, need(&m, "--keyboard-a11y")?, false)?;
+            check_a11y_json(&ab)?;
+            if shashes.contains(&ash) || ash == ish { return Err("keyboard_a11y duplicates earlier artifact.".into()); }
+            let w = goal::ensure_worker(&dir, m.get("--agent").map(String::as_str))?;
+            let rec = format!("{}\nscreenshots={}\ninteractions={}\nkeyboard_a11y={}", hdr("implementation","[ux-evidence:ux/v1]",cand), sspecs.join(","), isp, asp);
+            let h = replace_and_complete(&dir, &g, &prof.gates[1], &w, &base, &rec, &format!("Hashed {} screenshot(s) and JSON checks for {}.", sspecs.len(), cand))?;
+            println!("Recorded implementation on {} in {} (head {})", prof.gates[1], entry.rel, h);
+            Ok(())
+        }
+        "review" => {
+            let (m, _) = parse_opts(&args[3..], &["--candidate","--artifact","--verdict","--reviewer","--submit-by","--key","--sig"], &[])?;
+            let (cand, verd, rev) = (need(&m, "--candidate")?, need(&m, "--verdict")?, need(&m, "--reviewer")?);
+            if cand != prof.candidate || !matches!(verd, "pass"|"fail") || !valid_actor(rev) { return Err("Invalid candidate/verdict/reviewer.".into()); }
+            let auth = auth_prefix(&m)?;
+            let (sp, _, b) = hash_file(&dir, need(&m, "--artifact")?, false)?;
+            if verd == "pass" { check_review_json(&b)?; }
+            let rec = format!("{}\nverdict={}\nreview_artifact={}", hdr("independent-review","[ux-review:ux/v1]",cand), verd, sp);
+            let h = decide_signed_gate(&dir, &g, &gid, &prof.gates[2], rev, &auth, m.get("--submit-by").map(String::as_str), &base, verd == "pass", &rec, "Independent review failed.")?;
+            println!("Recorded independent-review ({}) on {} in {} (head {})", verd, prof.gates[2], entry.rel, h);
+            Ok(())
+        }
+        "acceptance" => {
+            let (m, _) = parse_opts(&args[3..], &["--candidate","--verdict","--rationale","--review-sha256","--user","--artifact","--submit-by","--key","--sig"], &[])?;
+            let (cand, verd, rat, rsha, usr) = (need(&m, "--candidate")?, need(&m, "--verdict")?, need(&m, "--rationale")?, need(&m, "--review-sha256")?, need(&m, "--user")?);
+            if cand != prof.candidate || !matches!(verd, "accept"|"reject") || !is_hex(rsha, 64) || !valid_actor(usr) || rat.trim().len() < 16 || config::has_control_chars(rat) || is_placeholder(rat) {
+                return Err("Invalid acceptance arguments (need >=16 char rationale and 64-hex --review-sha256).".into());
+            }
+            let auth = auth_prefix(&m)?;
+            let mut rec = format!("{}\nverdict={}\nreview_sha256={}\nrationale={}", hdr("human-acceptance","[ux-verdict:ux/v1]",cand), verd, rsha, rat.trim());
+            if let Some(ar) = m.get("--artifact") { let (sp, _, _) = hash_file(&dir, ar, false)?; rec.push_str(&format!("\nartifact={}", sp)); }
+            let h = decide_signed_gate(&dir, &g, &gid, &prof.gates[3], usr, &auth, m.get("--submit-by").map(String::as_str), &base, verd == "accept", &rec, "Human acceptance rejected.")?;
+            println!("Recorded human-acceptance ({}) on {} in {} (head {})", verd, prof.gates[3], entry.rel, h);
+            Ok(())
+        }
+        "cold-run" => {
+            let (m, _) = parse_opts(&args[3..], &["--candidate","--artifact","--agent"], &[])?;
+            let cand = need(&m, "--candidate")?;
+            if cand != prof.candidate { return Err("Candidate does not match active profile.".into()); }
+            let (sp, _, b) = hash_file(&dir, need(&m, "--artifact")?, false)?;
+            check_cold_run_json(&b)?;
+            let w = goal::ensure_worker(&dir, m.get("--agent").map(String::as_str))?;
+            let rec = format!("{}\nartifact={}", hdr("cold-run","[ux-evidence:ux/v1]",cand), sp);
+            let h = replace_and_complete(&dir, &g, &prof.gates[4], &w, &base, &rec, &format!("Hashed cold-run artifact for {}.", cand))?;
+            println!("Recorded cold-run on {} in {} (head {})", prof.gates[4], entry.rel, h);
+            Ok(())
+        }
+        "shipment" => {
+            let (m, _) = parse_opts(&args[3..], &["--candidate","--verdict","--rationale","--cold-run-sha256","--user","--submit-by","--key","--sig"], &[])?;
+            let (cand, verd, rat, csha, usr) = (need(&m, "--candidate")?, need(&m, "--verdict")?, need(&m, "--rationale")?, need(&m, "--cold-run-sha256")?, need(&m, "--user")?);
+            if cand != prof.candidate || !matches!(verd, "acknowledge"|"hold") || !is_hex(csha, 64) || !valid_actor(usr) || rat.trim().len() < 16 || config::has_control_chars(rat) || is_placeholder(rat) {
+                return Err("Invalid shipment arguments (need >=16 char rationale and 64-hex --cold-run-sha256).".into());
+            }
+            let auth = auth_prefix(&m)?;
+            let rec = format!("{}\nverdict={}\ncold_run_sha256={}\nrationale={}", hdr("shipment","[ux-ship:ux/v1]",cand), verd, csha, rat.trim());
+            let h = decide_signed_gate(&dir, &g, &gid, &prof.gates[5], usr, &auth, m.get("--submit-by").map(String::as_str), &base, verd == "acknowledge", &rec, "Shipment held.")?;
+            println!("Recorded shipment ({}) on {} in {} (head {})", verd, prof.gates[5], entry.rel, h);
+            Ok(())
+        }
+        other => Err(format!("Unknown evidence subcommand '{}'.", other)),
+    }
+}

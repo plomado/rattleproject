@@ -31,6 +31,7 @@ pub struct Config {
     pub readme_template: Option<String>,
     pub standards_dir: String,
     pub ignore: BTreeSet<String>,
+    pub trusted_human_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +172,7 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
         readme_template: None,
         standards_dir: "standards".to_string(),
         ignore: default_ignore(),
+        trusted_human_key: None,
     };
     if !path_lexists(&cfg_path) {
         return Ok(cfg);
@@ -242,6 +244,16 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
                 set.insert(s.to_string());
             }
             cfg.ignore = set;
+        }
+    }
+    if let Some(thk) = raw.get("trustedHumanKey") {
+        if !matches!(thk, json::Value::Null) {
+            let s = thk.as_str()
+                .ok_or_else(|| format!("{} 'trustedHumanKey' must be a 64-char lowercase hex Ed25519 pubkey.", CONFIG_FILE))?;
+            if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(format!("{} 'trustedHumanKey' must be 64 lowercase hex chars.", CONFIG_FILE));
+            }
+            cfg.trusted_human_key = Some(s.to_string());
         }
     }
     if !cfg.standards_dir.contains('/') {

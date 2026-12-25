@@ -103,6 +103,13 @@ pub fn fetch_verify(target_dir: &Path) -> Result<(u64, String, String), String> 
     Ok((seq, parts[2].to_string(), trimmed.to_string()))
 }
 
+pub fn read_with_trust(target_dir: &Path, trust_human: Option<&str>) -> Result<String, String> {
+    match trust_human {
+        Some(pk) if !pk.is_empty() => rt(&["--trust", pk, "read"], Some(target_dir)),
+        _ => rt(&["read"], Some(target_dir)),
+    }
+}
+
 pub fn fetch_brief(target_dir: &Path) -> Result<json::Value, String> {
     let out = rt(&["brief", "--json"], Some(target_dir))?;
     json::parse(&out).map_err(|e| format!("Invalid JSON from rattletassk brief --json: {}", e))
